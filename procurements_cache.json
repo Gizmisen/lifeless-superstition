@@ -279,9 +279,9 @@
     "tables_info": "Файлы отсутствуют",
     "related_links": "Мои приглашения: /supplier/invites\nМои заявки: /supplier/offers\nМои заявления ПКО: /supplier/applications\nВернуться в Реестр объявлений: /public/buys\nПоддержка: mailto:support@qpartners.kz",
     "contacts": {
-      "name": "Контактное лицо",
-      "email": "support@qpartners.kz",
-      "phone": "74222128"
+      "name": "Не указано",
+      "email": "Не указан",
+      "phone": "Не указан"
     },
     "structured_details": {
       "basic_info": {
@@ -297,9 +297,9 @@
       "description": "Количество по заявке - 6 месячный объем. Отгрузка лотами по заявке Покупателя.",
       "additional_info": "Количество по заявке - 6 месячный объем. Отгрузка лотами по заявке Покупателя.",
       "contacts": {
-        "name": "Контактное лицо",
-        "email": "support@qpartners.kz",
-        "phone": "74222128"
+        "name": "Не указано",
+        "email": "Не указан",
+        "phone": "Не указан"
       },
       "tables_info": "Файлы отсутствуют",
       "related_links": "Мои приглашения: /supplier/invites\nМои заявки: /supplier/offers\nМои заявления ПКО: /supplier/applications\nВернуться в Реестр объявлений: /public/buys\nПоддержка: mailto:support@qpartners.kz",
@@ -561,9 +561,9 @@
         },
         "tables_info": "Файлы отсутствуют",
         "contacts": {
-          "name": "Контактное лицо",
-          "email": "support@qpartners.kz",
-          "phone": "74222128"
+          "name": "Не указано",
+          "email": "Не указан",
+          "phone": "Не указан"
         },
         "additional_info": "Количество по заявке - 6 месячный объем. Отгрузка лотами по заявке Покупателя.",
         "related_links": "Мои приглашения: /supplier/invites\nМои заявки: /supplier/offers\nМои заявления ПКО: /supplier/applications\nВернуться в Реестр объявлений: /public/buys\nПоддержка: mailto:support@qpartners.kz"

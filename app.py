@@ -16,6 +16,9 @@ import base64
 from bs4 import BeautifulSoup
 import urllib3
 from category_normalizer import normalize_category
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.interval import IntervalTrigger
+import atexit
 import shutil
 import socket
 
@@ -86,6 +89,36 @@ def setup_authentication():
     except Exception as e:
         logger.error(f"❌ Ошибка настройки авторизации: {e}")
         return False
+
+
+
+# ========== АВТООБНОВЛЕНИЕ ==========
+def auto_refresh_cache():
+    """Фоновое обновление кэша закупок каждые 3 часа"""
+    global parsing_status
+    
+    # Проверяем что не идет другой парсинг
+    if parsing_status.get('is_parsing'):
+        logger.warning("⚠️ Парсинг уже запущен, пропускаем автообновление")
+        return
+    
+    try:
+        logger.info("🔄 Начинаем автоматическое обновление реестра...")
+        
+        # Запускаем парсинг
+        new_data = fetch_procurements_from_api(fast_mode=False, max_pages=None)
+        
+        if new_data:
+            save_cache(new_data)
+            logger.info(f"✅ Автообновление завершено: загружено {len(new_data)} закупок")
+        else:
+            logger.warning("⚠️ Автообновление не получило данных")
+            
+    except Exception as e:
+        logger.error(f"❌ Ошибка автообновления: {e}", exc_info=True)
+    finally:
+        parsing_status['is_parsing'] = False
+        parsing_status['message'] = 'Автообновление завершено'
 
 def save_cache(data):
     try:
@@ -2963,6 +2996,23 @@ if __name__ == '__main__':
 </body>
 </html>''')
         print("📄 Создан нормальный HTML шаблон")
+
+
+    # ========== НАСТРОЙКА АВТООБНОВЛЕНИЯ ==========
+    logger.info("⚙️ Настраиваем автообновление реестра каждые 3 часа...")
+    scheduler = BackgroundScheduler()
+    scheduler.add_job(
+        func=auto_refresh_cache,
+        trigger=IntervalTrigger(hours=3),
+        id='auto_refresh_job',
+        name='Автообновление реестра закупок',
+        replace_existing=True
+    )
+    scheduler.start()
+    
+    # Останавливаем scheduler при завершении приложения
+    atexit.register(lambda: scheduler.shutdown())
+    logger.info("✅ Автообновление настроено и запущено!")
 
     # Загружаем или обновляем кэш
     if not os.path.exists(DATA_FILE):
