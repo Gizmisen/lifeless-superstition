@@ -2,7 +2,7 @@
   {
     "id": "11207",
     "number": "11207-1",
-    "title": "Объявление: 11207-1. масла прокатные",
+    "title": "масла прокатные",
     "amount": 0,
     "method": "Тендер",
     "start_date": "11.12.2025 14:57",
@@ -277,15 +277,15 @@
     "documents": [],
     "raw_amount": 0.0,
     "tables_info": "Файлы отсутствуют",
-    "related_links": "Мои приглашения: /supplier/invites\nМои заявки: /supplier/offers\nМои заявления ПКО: /supplier/applications\nВернуться в Реестр объявлений: /public/buys\nsupport@qpartners.kz: mailto:support@qpartners.kz",
+    "related_links": "Мои приглашения: /supplier/invites\nМои заявки: /supplier/offers\nМои заявления ПКО: /supplier/applications\nВернуться в Реестр объявлений: /public/buys\nПоддержка: mailto:support@qpartners.kz",
     "contacts": {
+      "name": "Контактное лицо",
       "email": "support@qpartners.kz",
-      "phone": "84 44-4",
-      "name": "Контактное лицо"
+      "phone": "74222128"
     },
     "structured_details": {
       "basic_info": {
-        "title": "Объявление: 11207-1. масла прокатные",
+        "title": "масла прокатные",
         "number": "11207-1",
         "organizer": "АО QARMET",
         "amount": 0,
@@ -295,17 +295,20 @@
         "end_date": "18.12.2025 14:43"
       },
       "description": "Количество по заявке - 6 месячный объем. Отгрузка лотами по заявке Покупателя.",
-      "additional_info": null,
+      "additional_info": "Количество по заявке - 6 месячный объем. Отгрузка лотами по заявке Покупателя.",
       "contacts": {
+        "name": "Контактное лицо",
         "email": "support@qpartners.kz",
-        "phone": "84 44-4",
-        "name": "Контактное лицо"
+        "phone": "74222128"
       },
       "tables_info": "Файлы отсутствуют",
-      "related_links": "Мои приглашения: /supplier/invites\nМои заявки: /supplier/offers\nМои заявления ПКО: /supplier/applications\nВернуться в Реестр объявлений: /public/buys\nsupport@qpartners.kz: mailto:support@qpartners.kz",
+      "related_links": "Мои приглашения: /supplier/invites\nМои заявки: /supplier/offers\nМои заявления ПКО: /supplier/applications\nВернуться в Реестр объявлений: /public/buys\nПоддержка: mailto:support@qpartners.kz",
       "raw_data": {
         "start_date": "11.12.2025 14:57",
         "end_date": "18.12.2025 14:43",
+        "title": "масла прокатные",
+        "number": "11207-1",
+        "description": "Количество по заявке - 6 месячный объем. Отгрузка лотами по заявке Покупателя.",
         "api_raw_data": {
           "id": 11207,
           "parent_id": null,
@@ -556,16 +559,17 @@
             }
           }
         },
-        "title": "Объявление: 11207-1. масла прокатные",
         "tables_info": "Файлы отсутствуют",
         "contacts": {
+          "name": "Контактное лицо",
           "email": "support@qpartners.kz",
-          "phone": "84 44-4",
-          "name": "Контактное лицо"
+          "phone": "74222128"
         },
-        "related_links": "Мои приглашения: /supplier/invites\nМои заявки: /supplier/offers\nМои заявления ПКО: /supplier/applications\nВернуться в Реестр объявлений: /public/buys\nsupport@qpartners.kz: mailto:support@qpartners.kz"
+        "additional_info": "Количество по заявке - 6 месячный объем. Отгрузка лотами по заявке Покупателя.",
+        "related_links": "Мои приглашения: /supplier/invites\nМои заявки: /supplier/offers\nМои заявления ПКО: /supplier/applications\nВернуться в Реестр объявлений: /public/buys\nПоддержка: mailto:support@qpartners.kz"
       }
-    }
+    },
+    "additional_info": "Количество по заявке - 6 месячный объем. Отгрузка лотами по заявке Покупателя."
   },
   {
     "id": "11206",

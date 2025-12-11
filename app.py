@@ -732,86 +732,129 @@ def fetch_procurement_full_details(trade_id):
                 tables_info = '\n'.join(table_info[:20])
         details['tables_info'] = tables_info
 
-        # 7) Контакты: ищем в формате QARMET
+        # 7) Контакты: извлекаем из секции "Контакты для связи"
         contacts = {}
-        contact_patterns = [
-            r'([А-ЯЁ][А-ЯЁ\s\-]+)\s*\n?\s*(?:Эл\.\s*почта|Email|Почта|E-mail)[:\s]*([\w\.\-]+@[\w\.\-]+\.\w+)\s*\n?\s*(?:Телефон|Тел|Phone)[:\s]*([+\d\s\(\)\-]{8,})',
-            r'Контактное лицо[:\s]*([А-ЯЁ][А-ЯЁ\s\-]+)\s*(?:Эл\.\s*почта|Email|Почта|E-mail)[:\s]*([\w\.\-]+@[\w\.\-]+\.\w+)\s*(?:Телефон|Тел|Phone)[:\s]*([+\d\s\(\)\-]{8,})',
-            r'([А-ЯЁ][А-ЯЁ\s\-]+)[^@]+([\w\.\-]+@[\w\.\-]+\.\w+)[^+\d]*([+\d\s\(\)\-]{8,})'
-        ]
         all_text = response.text if response.status_code == 200 else ""
+        
+        # Сначала ищем блок "Контакты для связи" или "Дополнительная информация"
+        contact_section = ""
+        contact_block_patterns = [
+            r'Контакты для связи.*?(?=Контакты площадки|Ссылки|Дополнительная информация|<footer|$)',
+            r'Дополнительная информация.*?Контактное лицо.*?Телефон[:\s]*[^\<]+',
+            r'<div[^>]*class="[^"]*contact[^"]*"[^>]*>.*?</div>'
+        ]
+        
+        for pattern in contact_block_patterns:
+            match = re.search(pattern, all_text, re.IGNORECASE | re.DOTALL)
+            if match:
+                contact_section = match.group(0)
+                logger.debug(f"📋 Найдена секция контактов ({len(contact_section)} символов)")
+                break
+        
+        # Если не нашли специфическую секцию, используем всю страницу
+        if not contact_section:
+            contact_section = all_text
+            logger.debug("⚠️ Специфическая секция контактов не найдена, ищем по всей странице")
+        
+        # Паттерны для извлечения контактов
+        contact_patterns = [
+            # Паттерн 1: Контактное лицо + Email + Телефон (с переносами строк)
+            r'Контактное лицо[:\s]*([А-ЯЁ][А-ЯЁа-яё\s\-]+?)(?:\s*<br|</div|</p|\n).*?(?:Эл\.\s*почта|Email|E-mail)[:\s]*([\w\.\-]+@[\w\.\-]+\.\w+).*?(?:Телефон|Тел)[:\s]*([+\d\s\(\)\-]{8,})',
+            # Паттерн 2: Имя в теге, затем email и телефон
+            r'<[^>]*>([А-ЯЁ][А-ЯЁа-яё]+\s+[А-ЯЁ][А-ЯЁа-яё]+(?:\s+[А-ЯЁ][А-ЯЁа-яё]+)?)</[^>]*>.*?([\w\.\-]+@[\w\.\-]+\.\w+).*?(?:Телефон|Тел)[:\s]*([+\d\s\(\)\-]{8,})',
+            # Паттерн 3: Простой поиск - ИМЯ, email, телефон (порядок важен)
+            r'([А-ЯЁ][А-ЯЁа-яё]+\s+[А-ЯЁ][А-ЯЁа-яё]+)\s*.*?([\w\.\-]+@[\w\.\-]+\.\w+)\s*.*?(?:Телефон|Тел)[:\s]*([+\d\s\(\)\-]{8,})',
+        ]
+        
         contact_info_found = False
         for pattern in contact_patterns:
-            matches = re.findall(pattern, all_text, re.IGNORECASE | re.DOTALL)
+            matches = re.findall(pattern, contact_section, re.IGNORECASE | re.DOTALL)
             for match in matches:
                 if len(match) >= 3:
-                    name, email, phone = match[0].strip(), match[1].strip(), match[2].strip()
-                    if phone:
-                        phone = re.sub(r'\s+', '', phone)
-                        if phone.startswith('8') and len(phone) == 11:
-                            phone = '+7' + phone[1:]
-                        elif phone.startswith('7') and len(phone) == 11:
-                            phone = '+' + phone
-                        if phone.startswith('+7') and len(phone) == 12:
-                            phone = f"+7 ({phone[2:5]}) {phone[5:8]}-{phone[8:10]}-{phone[10:12]}"
-                    contacts = {
-                        'name': name or 'Контактное лицо',
-                        'email': email or 'Не указан',
-                        'phone': phone or 'Не указан'
-                    }
-                    contact_info_found = True
-                    logger.info(f"✅ Найдены контакты: {name}, {email}, {phone}")
-                    break
+                    name = match[0].strip()
+                    email = match[1].strip()
+                    phone = match[2].strip()
+                    
+                    # Очистка имени от HTML тегов
+                    name = re.sub(r'<[^>]+>', '', name)
+                    name = re.sub(r'\s+', ' ', name).strip()
+                    
+                    # Валидация и очистка email
+                    if '@' in email and '.' in email.split('@')[1]:
+                        # Очистка номера телефона
+                        if phone:
+                            # Удаляем все кроме цифр и '+'
+                            clean_phone = re.sub(r'[^\d\+]', '', phone)
+                            # Нормализуем формат (8 -> +7, 7 -> +7)
+                            if clean_phone.startswith('8') and len(clean_phone) == 11:
+                                clean_phone = '+7' + clean_phone[1:]
+                            elif clean_phone.startswith('7') and len(clean_phone) == 11:
+                                clean_phone = '+7' + clean_phone[1:]
+                            elif not clean_phone.startswith('+7') and len(clean_phone) == 10:
+                                clean_phone = '+7' + clean_phone
+                            
+                            # Форматируем: +7 (XXX) XXX-XX-XX
+                            if clean_phone.startswith('+7') and len(clean_phone) == 12:
+                                phone = f"+7 ({clean_phone[2:5]}) {clean_phone[5:8]}-{clean_phone[8:10]}-{clean_phone[10:12]}"
+                            else:
+                                phone = clean_phone
+                        
+                        contacts = {
+                            'name': name or 'Не указано',
+                            'email': email,
+                            'phone': phone or 'Не указан'
+                        }
+                        contact_info_found = True
+                        logger.info(f"✅ Извлечены контакты: {name}, {email}, {phone}")
+                        break
             if contact_info_found:
                 break
-
+        
+        # Если контакты не найдены по паттернам, пробуем альтернативный метод
         if not contact_info_found:
-            name_patterns = [r'Контактное лицо[:\s]*([А-ЯЁ][А-ЯЁ\s\-]+)', r'([А-ЯЁ][А-ЯЁ\s\-]+)\s*$']
-            contact_name = 'Контактное лицо'
-            for pattern in name_patterns:
-                match = re.search(pattern, all_text, re.IGNORECASE)
-                if match:
-                    contact_name = match.group(1).strip()
-                    break
-            email_match = re.search(r'[\w\.\-]+@[\w\.\-]+\.\w+', all_text)
+            logger.debug("⚠️ Основные паттерны не сработали, пробуем альтернативный поиск...")
+            
+            # Ищем имя
+            name_match = re.search(r'Контактное лицо[:\s]*([А-ЯЁ][А-ЯЁа-яё\s\-]+?)(?:\s*<|</|Эл\.|Email|$)', contact_section, re.IGNORECASE)
+            if not name_match:
+                # Ищем капитализированное имя из 2-3 слов
+                name_match = re.search(r'([А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+(?:\s+[А-ЯЁ][а-яё]+)?)', contact_section)
+            
+            contact_name = name_match.group(1).strip() if name_match else 'Не указано'
+            contact_name = re.sub(r'<[^>]+>', '', contact_name)
+            contact_name = re.sub(r'\s+', ' ', contact_name).strip()
+            
+            # Ищем email
+            email_match = re.search(r'[\w\.\-]+@[\w\.\-]+\.\w+', contact_section)
             email = email_match.group(0) if email_match else 'Не указан'
-            phone_match = re.search(r'(\+?7[\d\s\(\)\-]{9,}|8[\d\s\(\)\-]{9,})', all_text)
+            
+            # Ищем телефон
+            phone_match = re.search(r'(?:Телефон|Тел)[:\s]*([+\d\s\(\)\-]{8,})', contact_section, re.IGNORECASE)
+            if not phone_match:
+                phone_match = re.search(r'(\+?7[\d\s\(\)\-]{9,}|8[\d\s\(\)\-]{9,})', contact_section)
+            
             phone = 'Не указан'
             if phone_match:
-                raw_phone = phone_match.group(0).strip()
+                raw_phone = phone_match.group(1).strip() if len(phone_match.groups()) > 0 else phone_match.group(0).strip()
                 raw_phone = re.sub(r'[^\d\+]', '', raw_phone)
+                
+                # Нормализация
                 if raw_phone.startswith('8') and len(raw_phone) == 11:
                     raw_phone = '+7' + raw_phone[1:]
                 elif raw_phone.startswith('7') and len(raw_phone) == 11:
-                    raw_phone = '+' + raw_phone
+                    raw_phone = '+7' + raw_phone[1:]
+                elif not raw_phone.startswith('+7') and len(raw_phone) == 10:
+                    raw_phone = '+7' + raw_phone
+                
+                # Форматирование
                 if raw_phone.startswith('+7') and len(raw_phone) == 12:
                     phone = f"+7 ({raw_phone[2:5]}) {raw_phone[5:8]}-{raw_phone[8:10]}-{raw_phone[10:12]}"
                 else:
                     phone = raw_phone
+            
             contacts = {'name': contact_name, 'email': email, 'phone': phone}
-
-        try:
-            for table in soup.find_all('table'):
-                for row in table.find_all('tr'):
-                    cells = [td.get_text(strip=True) for td in row.find_all('td')]
-                    if len(cells) >= 2:
-                        for i, cell in enumerate(cells):
-                            if any(keyword in cell.lower() for keyword in ['контакт', 'контакты', 'связь']):
-                                if i + 1 < len(cells):
-                                    contact_text = cells[i + 1]
-                                    email_match = re.search(r'[\w\.\-]+@[\w\.\-]+\.\w+', contact_text)
-                                    if email_match and contacts.get('email') == 'Не указан':
-                                        contacts['email'] = email_match.group(0)
-                                    phone_match = re.search(r'(\+?7[\d\s\(\)\-]{9,}|8[\d\s\(\)\-]{9,})', contact_text)
-                                    if phone_match and contacts.get('phone') == 'Не указан':
-                                        raw_phone = re.sub(r'[^\d\+]', '', phone_match.group(0).strip())
-                                        if raw_phone.startswith('8') and len(raw_phone) == 11:
-                                            raw_phone = '+7' + raw_phone[1:]
-                                        if raw_phone.startswith('+7') and len(raw_phone) == 12:
-                                            contacts['phone'] = f"+7 ({raw_phone[2:5]}) {raw_phone[5:8]}-{raw_phone[8:10]}-{raw_phone[10:12]}"
-        except Exception as e:
-            logger.debug(f"Ошибка поиска контактов в таблицах: {e}")
-
+            logger.info(f"✅ Контакты (альтернативный поиск): {contact_name}, {email}, {phone}")
+        
         details['contacts'] = contacts
 
         # 8) Дополнительная информация
