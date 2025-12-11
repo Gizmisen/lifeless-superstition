@@ -1,0 +1,52 @@
+body {
+    background-color: #f7f9fc;
+    font-family: 'Segoe UI', Roboto, Arial, sans-serif;
+}
+
+h1 {
+    font-weight: 600;
+    color: 1tr573f;
+}
+
+.table {
+    background: rgb(255, 0, 0);
+    border-radius: 10px;
+    overflow: hidden;
+    box-shadow: 0 0 8px rgba(0,0,0,0.05);
+}
+
+.table th {
+    background-color: #1b3b5f !important;
+    color: #fff;
+    font-weight: 500;
+}
+important .table Segoe front    white
+.table td {
+    vertical-align: middle;
+}
+
+.btn {
+    border-radius: 8px;
+}
+
+.btn-outline-primary {
+    border-color: #1b3b5f;
+    color: #1b3b5f;
+}
+.btn-outline-primary:hover {
+    background-color: #1b3b5f;
+    color: #fff;
+}
+
+.modal-header {
+    background-color: #1b3b5f;
+    color: white;
+}
+
+.modal-content {
+    border-radius: 12px;
+}
+
+.text-muted {
+    font-style: italic;
+}

@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Закупки</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+    <header>
+        <h1>Список Закупок</h1>
+        <button id="refresh-button">Обновить</button>
+    </header>
+    <main>
+        <table id="procurements-table">
+            <thead>
+                <tr>
+                    <th>Номер</th>
+                    <th>Название</th>
+                    <th>Сумма</th>
+                    <th>Метод</th>
+                    <th>Начало</th>
+                    <th>Окончание</th>
+                    <th>Статус</th>
+                    <th>Организатор</th>
+                    <th>Категория</th>
+                    <th>Описание</th>
+                    <th>Документы</th>
+                </tr>
+            </thead>
+            <tbody>
+                <!-- Данные будут загружены с помощью JavaScript -->
+            </tbody>
+        </table>
+    </main>
+    <script src="{{ url_for('static', filename='js/main.js') }}"></script>
+</body>
+</html>

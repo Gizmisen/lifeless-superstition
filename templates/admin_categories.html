@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Админ: мапа категорий</title>
+  <link href="/static/css/style.css" rel="stylesheet">
+  <style>
+    body{padding:20px;font-family:Arial,Helvetica,sans-serif}
+    textarea{width:100%;height:70vh;font-family:monospace;font-size:13px}
+    .controls{margin-top:10px}
+    .btn{padding:6px 12px;border:1px solid #888;background:#f5f5f5;cursor:pointer}
+    .btn-primary{background:#007bff;color:#fff;border-color:#007bff}
+    .status{margin-left:10px}
+  </style>
+</head>
+<body>
+  <h2>Редактор `inferred_category_map.json`</h2>
+  <p>Отредактируйте JSON и нажмите <strong>Сохранить</strong>. Формат: объект с ключами ID категорий.</p>
+  <textarea id="mapTextarea">{{ json_data|safe }}</textarea>
+  <div class="controls">
+    <button id="saveBtn" class="btn btn-primary">Сохранить</button>
+    <button id="prettyBtn" class="btn">Форматировать</button>
+    <span id="result" class="status"></span>
+  </div>
+
+  <script>
+    const saveBtn = document.getElementById('saveBtn');
+    const prettyBtn = document.getElementById('prettyBtn');
+    const ta = document.getElementById('mapTextarea');
+    const result = document.getElementById('result');
+
+    prettyBtn.addEventListener('click', ()=>{
+      try{
+        const parsed = JSON.parse(ta.value);
+        ta.value = JSON.stringify(parsed, null, 2);
+        result.textContent = 'Отформатировано';
+      }catch(e){
+        result.textContent = 'Ошибка JSON: ' + e.message;
+      }
+    });
+
+    saveBtn.addEventListener('click', async ()=>{
+      if(!confirm('Вы уверены? Сохранение перезапишет текущую мапу и создаст бэкап. Продолжить?')) return;
+      result.textContent = 'Сохраняю...';
+      try{
+        // send as form field 'map'
+        const form = new URLSearchParams();
+        form.append('map', ta.value);
+        const resp = await fetch('/api/admin/categories', {method:'POST', body: form});
+        const j = await resp.json();
+        if(resp.ok && j.success){
+          result.textContent = `Сохранено: ${j.count} записей. Изменено в кэше: ${j.changed_in_cache || 0}`;
+        }else{
+          result.textContent = 'Ошибка: ' + (j.error || JSON.stringify(j));
+        }
+      }catch(e){
+        result.textContent = 'Ошибка: ' + e.message;
+      }
+    });
+  </script>
+</body>
+</html>

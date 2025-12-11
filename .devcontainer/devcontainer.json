@@ -1,31 +1,15 @@
 {
-  "image": "mcr.microsoft.com/devcontainers/universal:2",
-  "hostRequirements": {
-    "cpus": 4
-  },
-  "waitFor": "onCreateCommand",
-  "updateContentCommand": "pip install -r requirements.txt",
-  "postCreateCommand": "",
-  "postAttachCommand": {
-    "server": "flask --debug run"
-  },
-  "portsAttributes": {
-    "5000": {
-      "label": "Application",
-      "onAutoForward": "openPreview"
-    }
-  },
-  "customizations": {
-    "codespaces": {
-      "openFiles": [
-        "templates/index.html"
-      ]
+    "name": "Flask App",
+    "image": "mcr.microsoft.com/devcontainers/python:3.11",
+    "features": {
+        "ghcr.io/devcontainers/features/python:1": {}
     },
-    "vscode": {
-      "extensions": [
-        "ms-python.python"
-      ]
-    }
-  },
-  "forwardPorts": [5000]
+    "portsAttributes": {
+        "5000": {
+            "label": "Flask App",
+            "onAutoForward": "openPreview"
+        }
+    },
+    "postCreateCommand": "pip install flask requests pandas openpyxl",
+    "forwardPorts": [5000]
 }
