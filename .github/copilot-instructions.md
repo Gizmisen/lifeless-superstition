@@ -1,158 +1,74 @@
-# QPartners Procurement Parser - AI Agent Instructions
+# QPartners Procurement Parser — AI Guide
 
-## 🎯 Project Overview
+## Architecture Overview
+**Single Flask app** (`app.py`, 2245 lines) managing procurement data from `https://api.qpartners.kz`. Two modes: **live API fetching** (full details, documents, contacts, lots) and **fast-mode** (skip heavy operations).
 
-**QPartners Parser** is a Flask-based web scraper that aggregates government procurement data from `qpartners.kz` (Kazakhstan's procurement platform). It serves as both a backend API and web interface for browsing, filtering, and exporting procurement records.
+**Data flow:**
+- `fetch_procurements_from_api()` → paginated `/api/public/trade/buys` API calls → per-procurement: documents, full details, lots, contacts → cached as JSON (`procurements_cache.json`)
+- Frontend loads cache → users can filter by category, download docs as ZIP, export CSV
 
-### Architecture
-- **Backend**: Flask app (`app.py`) - parses API, handles authentication, manages cache
-- **Frontend**: Bootstrap 5 SPA in `templates/index.html` - interactive data browser
-- **Data Layer**: JSON cache (`procurements_cache.json`) for persistence
-- **External API**: https://api.qpartners.kz - source of procurement data
+## Critical Domain Concepts
+1. **Procurement record** (`dict`): `id|number|title|amount|raw_amount|method|status|start_date|end_date|category|link|organizer|description|full_details|documents|raw_amount`. Each has live-fetched `full_details{}` (detailed info from HTML parse) + `documents[]` list.
+2. **Documents**: fetched from `/api/public/trade/buys/{id}/files` (primary), fallback to public page HTML parsing. Must set `real_document=True` + `source` field.
+3. **Lots** (line items): from `/api/public/trade/buys/{id}/lots` or `/api/public/trade/buys/{id}` JSON, fallback HTML table parse. Contains `ozu_code|tnved_code|quantity|price|amount`.
+4. **Dates**: multi-format parser (`parse_and_format_date`). Input: ISO, `DD.MM.YYYY`, Russian text (e.g., "12 января 2025"). Output: **strict `DD.MM.YYYY` or `DD.MM.YYYY HH:MM` string**, never `None`.
+5. **Categories**: raw text normalized via regex rules in `category_normalizer.py` (e.g., "ремонт" → "Ремонт и обслуживание"). Admin UI at `/admin/categories` maps category IDs to canonical names.
 
-## 🔑 Critical Patterns & Workflows
+## Authentication & Network
+- **Cookies**: `Config.load_cookies()` reads from env (`AUTH_COOKIE`, `GA_COOKIE`) or `credentials.json`. Stored + merged in `RUNTIME_COOKIES` (runtime update endpoint: `POST /api/admin/cookies`).
+- **Session**: SSL verify disabled (`session.verify=False`). Headers include User-Agent + Referer.
+- **Rate limiting**: **MANDATORY `time.sleep(0.5)` between API calls** (loop line ~630); `0.1` only in fast-mode. Missing delays = 429 errors.
+- **Auth check**: `GET /debug-auth` tests credentials; if 401/403 → cookies expired.
 
-### 1. **Authentication Flow**
-The app uses cookie-based auth hardcoded in `app.py` (lines 45-56):
-```python
-COOKIES = {
-    'i18n_redirected': 'ru',
-    '_ga': 'GA1.1.1512509498.1758280468',
-    'auth': '%7B%22authenticated%22%3A...'  # URL-encoded session token
-}
-```
-**Key constraint**: Cookies are time-limited and must be manually refreshed. When requests fail with 401/403, first check if cookies have expired (test via `/debug-auth` endpoint).
+## Key Data Fetching Functions (understand before editing)
+- `fetch_procurements_from_api(fast_mode=False, max_pages=None)`: main loop. Sets global `parsing_status` dict for UI progress. Returns list of procurement dicts.
+- `fetch_documents_for_procurement_authenticated(trade_id)`: tries `/api/public/trade/buys/{id}/files` first, fallback to public page HTML parse. **Each doc must have `real_document=True` + `source` field**.
+- `fetch_procurement_full_details(trade_id)`: calls API for dates/category, parses HTML for title/description/contacts. Returns dict with detailed fields.
+- `parse_and_format_date(raw_string)`: **critical**—converts any date format to `DD.MM.YYYY` or `DD.MM.YYYY HH:MM`. Uses regex patterns + Russian month names. Returns `None` if unparseable (log warning).
+- `normalize_category(raw_text)`: regex-based normalization. Maps raw category text to canonical labels via rules in `category_normalizer.py`.
 
-### 2. **Data Fetching Strategy**
-Three-tier approach (see `fetch_procurements_from_api()` ~line 120):
+## Cache & State Management
+- **Format**: `procurements_cache.json` = JSON list of procurement dicts OR `{"data": [...]}` (backward compatible via `load_cache()`).
+- **Atomic writes**: `save_cache(data)` uses single `json.dump()` to prevent partial writes.
+- **Caching issue**: when updating procurements, always call `save_cache()` after modifications, or use `/refresh` endpoint for async update.
+- **Global state**: `parsing_status` dict tracks current parsing progress (`is_parsing|progress|current|total|message`). Check before starting new parse to avoid race conditions.
 
-1. **Primary**: Query `/api/public/trade/buys` (paginated) → gets procurement list
-2. **Secondary**: For each procurement, call `/api/public/trade/buys/{ID}/files` → gets documents with signed URLs
-3. **Fallback**: Parse public HTML page as backup (rarely needed)
+## Common Workflows
+1. **Add new API field to procurement:** update `fetch_procurements_from_api()` dict construction (line ~625), then `fetch_procurement_full_details()` parser, then `save_cache()` call.
+2. **Fix date parsing:** add pattern to `parse_and_format_date()` formats list (line ~765). Test via `/debug/dates/{id}`.
+3. **Improve document detection:** edit `fetch_documents_for_procurement_authenticated()` or `fetch_documents_from_public_page()`. Check via `/test-real-documents/{id}`.
+4. **Tweak category mapping:** edit `category_normalizer.py` rules (line ~25). Update category icons in `/api/categories` route.
+5. **Diagnose auth issues:** run `/debug-auth` → check logs → inspect `runtime_cookies.json` if needed.
 
-**Rate limiting**: `time.sleep(0.5)` between requests is REQUIRED - omitting causes 429 errors. Maintain this delay in any new batch operations.
+## Gotchas & Non-obvious Patterns
+- **Date validation**: some API dates are empty; HTML parse must fallback. Order: API date → HTML → search text patterns.
+- **Fast-mode**: `?fast=true` query param skips documents/full_details to speed up list refresh (~3s vs ~2min). Use in UI "quick refresh" button.
+- **Documents deduplication**: public page parser can return duplicates (same URL, different parse paths). `fetch_documents_for_procurement_authenticated()` dedupes by `download_url`.
+- **Category inference**: if category empty, defaults to "Прочее". Admin page lets map category IDs → names, applies retroactively to cache.
+- **Threading**: `/refresh` uses daemon thread; sets `parsing_status['is_parsing']=True` at start, `False` in finally block. UI polls `/api/parsing-status` for progress.
+- **SSL disabled**: `session.verify=False` is required (server has self-signed cert). Do NOT remove.
 
-### 3. **Document Handling**
-Documents are fetched in two ways:
+## Endpoints Cheat Sheet
+| Route | Method | Purpose | Notes |
+|-------|--------|---------|-------|
+| `/refresh?fast=true&pages=5` | GET | Async parse (bg thread) | returns immediately, check `/api/parsing-status` |
+| `/api/procurements` | GET | All cached procurements | large response (~1-2MB) |
+| `/api/categories` | GET | Distinct categories + counts | extracted from cache, not API |
+| `/api/procurement/{id}/info` | GET | Live-fetch single procurement details | calls `fetch_procurement_full_details` |
+| `/api/procurement/{id}/documents` | GET | Fetch docs for procurement | calls `fetch_documents_for_procurement_authenticated` |
+| `/api/procurement/{id}/lots` | GET | Fetch lots (line items) | calls `fetch_procurement_lots` |
+| `/download-procurement-documents/{id}` | GET | Download docs as ZIP | filters `real_document=True` |
+| `/download-all` | GET | Export all to CSV | streaming response |
+| `/admin/categories` | GET | Category mapping UI | edit `inferred_category_map.json` |
+| `/debug-auth` | GET | Check credentials | returns `authenticated`, `test_api_status` |
+| `/debug/dates/{id}` | GET | Show date parsing results | useful for debugging date issues |
+| `/test-real-documents/{id}` | GET | Show all docs found for procurement | compare `real_documents` vs `all_documents` |
 
-- **API documents** (preferred): Returned from `/api/public/trade/buys/{ID}/files` with pre-signed download URLs
-- **Public page documents** (fallback): Parsed from HTML via BeautifulSoup (see `fetch_documents_from_public_page()`)
-
-The frontend shows doc icons based on file extension (see `get_file_icon()` function). Always preserve the `source` field to track origin.
-
-### 4. **Category & Group System**
-Categories are dynamically loaded from the API:
-- **API endpoint**: `/api/categories` returns list from `fetch_categories_from_api()` (~line 100)
-- **Assignment**: During fetch, category is determined from:
-  1. Item's `category` field from API response
-  2. Full details from procurement page
-  3. Default to "Прочее" (Miscellaneous)
-- **Frontend**: JavaScript in `loadCategories()` populates filter buttons dynamically
-- **Storage**: Each procurement record stores `category` field for filtering/export
-
-When modifying category logic, update both the backend (`fetch_procurements_from_api()` ~line 280) and ensure the JS delegation event handler in `setupEventListeners()` still works.
-Each procurement record has this structure:
-```python
-{
-    'id': str,              # Trade ID (e.g., '10401')
-    'title': str,           # Procurement name
-    'amount': str,          # Formatted amount (e.g., '1,234,567 KZT')
-    'raw_amount': float,    # Numeric for sorting
-    'start_date': str,      # 'DD.MM.YYYY HH:MM' format
-    'end_date': str,        # 'DD.MM.YYYY HH:MM' format
-    'status': str,          # e.g., 'Опубликовано'
-    'method': str,          # e.g., 'Открытый торг'
-    'organizer': str,       # Company name
-    'link': str,            # Public URL
-    'documents': [...]      # See doc structure below
-}
-```
-
-Document structure:
-```python
-{
-    'id': str,
-    'name': str,            # Filename
-    'url': str,             # Download URL (may have signature)
-    'type': str,            # File extension
-    'size': str,            # File size (if available)
-    'source': str,          # 'api_files' or 'public_page'
-    'real_document': bool   # True if verified
-}
-```
-
-### 5. **Date Parsing Complexity**
-The `parse_and_format_date()` function (line 354) handles multiple incoming formats:
-- `YYYY-MM-DD HH:MM:SS` (API standard)
-- `DD.MM.YYYY HH:MM` (Russian format)
-- `12 января 2025` (Russian text format)
-
-**Always output format**: `DD.MM.YYYY HH:MM`
-
-When adding date fields, pass through `parse_and_format_date()` - don't assume input format.
-
-### 6. **Caching Strategy**
-- Cache file: `procurements_cache.json`
-- Load on startup (line 1997-2005)
-- Update on `/refresh` endpoint (triggers `fetch_procurements_from_api()`)
-- **Cache is persistent** - deletions require manual file removal
-
-**Important**: Large cache (>1000 records) takes time to load - consider lazy pagination in frontend.
-
-## 🚀 Developer Workflows
-
-### Running Locally
-```bash
-# Install deps
-pip install -r requirements.txt
-
-# Run with auto-reload (dev mode)
-python app.py
-
-# Server at: http://localhost:5001
-# Auth check: http://localhost:5001/debug-auth
-# Admin endpoints: http://localhost:5001/admin-stats
-```
-
-### Testing New API Endpoints
-1. Update `COOKIES` if expired (visit qpartners.kz, capture `auth` cookie)
-2. Test via `/debug-*` routes first (don't modify production data)
-3. Add `time.sleep(0.5)` between requests in loops
-4. Log at INFO level: `logger.info(f"Description: {data}")`
-
-### Key Debug Routes
-- `/debug-auth` - Test authentication status
-- `/api/procurements` - Get cached data as JSON
-- `/test-real-documents/{ID}` - Fetch specific procurement details
-- `/admin-stats` - Cache statistics
-- `/api/categories` - Get available categories
-- `/api/groups` - Get available groups (if configured)
-
-## ⚠️ Common Gotchas
-
-1. **SSL Verification Disabled**: `session.verify = False` at line 36 - this is intentional for self-signed cert handling
-2. **Cookie Expiration**: Auth fails silently (200 status but no data) - always test `/debug-auth` first
-3. **Document URLs**: May contain URL-encoded characters - use `unquote()` when processing
-4. **Pagination**: API uses `per_page=20` by default - when fetching all, increment page number
-5. **Timestamps**: Always use parsed timestamps for sorting, not raw strings
-
-## 📦 Dependencies
-
-Key packages (from `requirements.txt`):
-- **Flask** (3.0.3) - Web framework, routes
-- **requests** (2.32.3) - HTTP client for API calls
-- **BeautifulSoup4** (4.12.3) - HTML parsing (fallback documents)
-- **pandas** (2.2.3) - Data analysis (exported Excel/CSV)
-- **APScheduler** (3.10.4) - Background tasks (imported but minimal usage)
-
-**No ORM** - all data is JSON-based, not database-backed.
-
-## 🛠️ When Modifying Code
-
-- **Frontend changes**: Edit `templates/index.html` - uses inline Bootstrap 5 + vanilla JS
-- **API changes**: Add routes before `if __name__ == '__main__'` block (line ~1990)
-- **Parser changes**: Modify `fetch_*` functions, verify with test data first
-- **New dependencies**: Add to `requirements.txt` AND document usage reason
-- **Config changes**: Use environment variables (e.g., `PORT`, `DEBUG`)
-
-Always maintain the cache structure when adding new fields - test with `load_cache()` to ensure backwards compatibility.
+## When Making Changes
+1. **Always test date parsing:** new date format? add to `parse_and_format_date()` then verify via `/debug/dates/{id}`.
+2. **Preserve delays:** never remove `time.sleep()` calls in fetch loops.
+3. **Maintain backward compatibility:** cache format supports both `[]` and `{"data":[]}`. When adding fields, ensure `load_cache()` still works.
+4. **Log at INFO level:** use `logger.info(f"... {variable}...")` for network steps, doc counts, parsing progress. Helps debugging.
+5. **Check cookies before mass requests:** run `/debug-auth` first. If 401, cookies expired—advise user to update via `/api/admin/cookies`.
+6. **Update both API fetch AND HTML fallback:** most fields have two sources (API → HTML backup). Keep both current.
+7. **Test in fast-mode:** ensure changes don't break `fast_mode=True` code paths (no docs/full_details fetches).

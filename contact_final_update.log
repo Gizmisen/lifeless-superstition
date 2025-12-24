@@ -1,0 +1,6 @@
+✅ Загрузили переменные окружения
+✅ Загрузили приложение
+📋 Всего закупок: 236
+Traceback (most recent call last):
+  File "<stdin>", line 56, in <module>
+AttributeError: 'list' object has no attribute 'get'

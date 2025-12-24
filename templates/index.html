@@ -378,6 +378,9 @@
                     <button class="btn btn-refresh action-btn" onclick="refreshData()">
                         <i class="fas fa-sync-alt me-2"></i>Обновить данные
                     </button>
+                    <button class="btn btn-info action-btn" onclick="syncData()" title="Быстрая синхронизация: только новые и удалённые">
+                        <i class="fas fa-exchange-alt me-2"></i>Синхронизировать
+                    </button>
                     <button class="btn btn-success action-btn" onclick="loadFromCache()">
                         <i class="fas fa-download me-2"></i>Загрузить из кэша
                     </button>
@@ -427,15 +430,18 @@
                     </div>
                 </div>
                 
-                <div class="mb-3">
-                    <label class="form-label">Категории:</label>
-                    <div class="d-flex flex-wrap">
-                        <button class="filter-btn active" data-category="">Все</button>
-                        <button class="filter-btn" data-category="Технологические и сырьевые материалы">Сырье</button>
-                        <button class="filter-btn" data-category="Вспомогательные и строительные материалы">Строительные</button>
-                        <button class="filter-btn" data-category="Запасные части к автотранспорту">Запчасти</button>
-                        <button class="filter-btn" data-category="Работы и услуги">Услуги</button>
-                        <button class="filter-btn" data-category="Прочее">Прочее</button>
+                <div class="row mb-3">
+                    <div class="col-md-6">
+                        <label class="form-label">Группа:</label>
+                        <select class="form-control" id="group-filter">
+                            <option value="">Все группы</option>
+                        </select>
+                    </div>
+                    <div class="col-md-6">
+                        <label class="form-label">Категория:</label>
+                        <select class="form-control" id="category-filter">
+                            <option value="">Все категории</option>
+                        </select>
                     </div>
                 </div>
                 
@@ -610,14 +616,72 @@
                 });
             });
 
-            // Категории
-            document.querySelectorAll('.filter-btn').forEach(btn => {
-                btn.addEventListener('click', function() {
-                    document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
-                    this.classList.add('active');
-                    filterProcurements();
-                });
+            // Группа и категория
+            document.getElementById('group-filter').addEventListener('change', function() {
+                filterProcurements();
             });
+
+            document.getElementById('category-filter').addEventListener('change', function() {
+                filterProcurements();
+            });
+
+            // Загруженi группы и категории
+            loadGroupsAndCategories();
+        }
+
+        // Загрузка групп и категорий
+        function safeJson(response) {
+            const ct = response.headers.get('content-type') || '';
+            if (!ct.includes('application/json')) {
+                return Promise.reject(new Error('Не JSON ответ'));
+            }
+            return response.json();
+        }
+
+        function loadGroupsAndCategories() {
+            // Загружаем категории
+            fetch('/api/categories')
+                .then(safeJson)
+                .then(data => {
+                    if (data && data.success && Array.isArray(data.categories)) {
+                        const select = document.getElementById('category-filter');
+                        select.innerHTML = '<option value="">Все категории</option>';
+                        data.categories.forEach(cat => {
+                            const opt = document.createElement('option');
+                            opt.value = cat.name;
+                            opt.textContent = `${cat.icon} ${cat.name} (${cat.count})`;
+                            select.appendChild(opt);
+                        });
+                    } else {
+                        showToast('⚠️ Категории недоступны', 'warning');
+                    }
+                })
+                .catch(e => {
+                    console.error('Ошибка загрузки категорий:', e);
+                    showToast('❌ Ошибка загрузки категорий', 'danger');
+                });
+
+            // Загружаем группы
+            fetch('/api/groups')
+                .then(safeJson)
+                .then(data => {
+                    if (data && data.success && Array.isArray(data.groups)) {
+                        const select = document.getElementById('group-filter');
+                        select.innerHTML = '<option value="">Все группы</option>';
+                        data.groups.forEach(grp => {
+                            const opt = document.createElement('option');
+                            opt.value = grp.name;
+                            opt.textContent = `${grp.icon} ${grp.name}`;
+                            select.appendChild(opt);
+                        });
+                    } else {
+                        showToast('⚠️ Группы недоступны', 'warning');
+                    }
+                })
+                .catch(e => {
+                    console.error('Ошибка загрузки групп:', e);
+                    showToast('❌ Ошибка загрузки групп', 'danger');
+                });
         }
 
         // Загрузка данных
@@ -629,7 +693,7 @@
                     if (!response.ok) {
                         throw new Error('Ошибка сети: ' + response.status);
                     }
-                    return response.json();
+                    return safeJson(response);
                 })
                 .then(data => {
                     hideLoading();
@@ -671,8 +735,7 @@
                     }
 
                     // Запущен фоновый парсинг — опрашиваем статус
-                    const startTs = Date.now();
-                    const maxMs = 1000 * 60 * 5; // 5 минут таймаут
+                    // Без жёсткого таймаута: держим полосу до фактического завершения парсинга
                     const interval = setInterval(() => {
                         fetch('/api/parsing-status')
                             .then(r => r.json())
@@ -694,14 +757,6 @@
                                     showToast('✅ Парсинг завершён, данные обновлены', 'success');
                                     return;
                                 }
-
-                                // Если превышен таймаут — прерываем и сообщаем
-                                if (Date.now() - startTs > maxMs) {
-                                    clearInterval(interval);
-                                    hideLoading();
-                                    progressContainer.style.display = 'none';
-                                    showToast('⚠️ Парсинг слишком долго не отвечает — попробуйте позже', 'warning');
-                                }
                             })
                             .catch(err => {
                                 console.error('Ошибка статуса парсинга:', err);
@@ -722,28 +777,106 @@
             loadData();
         }
 
+        // Синхронизация (дельта-обновление)
+        function syncData() {
+            console.log('🔄 syncData() вызвана — запускаю дельта-синхронизацию');
+            
+            const progressContainer = document.getElementById('progress-container');
+            if (progressContainer) progressContainer.style.display = 'block';
+            
+            showLoading();
+            
+            fetch('/sync')
+                .then(response => {
+                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                    return response.json();
+                })
+                .then(data => {
+                    if (!data.success) {
+                        throw new Error(data.error || 'Неизвестная ошибка');
+                    }
+                    
+                    showToast('⚡ Дельта-синхронизация запущена в фоне', 'info');
+                    
+                    // Опрашиваем статус парсинга
+                    const interval = setInterval(() => {
+                        fetch('/api/parsing-status')
+                            .then(resp => resp.json())
+                            .then(status => {
+                                if (status.success && status.is_parsing) {
+                                    const progress = Math.min(status.progress, 99);
+                                    document.getElementById('progress-bar').style.width = progress + '%';
+                                    document.getElementById('progress-percent').textContent = progress + '%';
+                                    
+                                    const msg = status.message || 'Синхронизация...';
+                                    document.getElementById('progress-message').textContent = msg;
+                                } else if (!status.is_parsing) {
+                                    clearInterval(interval);
+                                    document.getElementById('progress-bar').style.width = '100%';
+                                    document.getElementById('progress-percent').textContent = '100%';
+                                    hideLoading();
+                                    progressContainer.style.display = 'none';
+                                    loadData();
+                                    showToast('✅ Синхронизация завершена: ' + (status.message || ''), 'success');
+                                    return;
+                                }
+                            })
+                            .catch(err => {
+                                console.error('Ошибка статуса синхронизации:', err);
+                            });
+                    }, 1000);
+                })
+                .catch(error => {
+                    console.error('❌ Ошибка синхронизации:', error);
+                    hideLoading();
+                    progressContainer.style.display = 'none';
+                    showToast('❌ Ошибка: ' + error.message, 'danger');
+                });
+        }
+
         // Фильтрация
         function filterProcurements() {
             const searchTerm = document.getElementById('search-input').value.toLowerCase();
             const statusFilter = document.getElementById('status-filter').value;
             const startDate = document.getElementById('start-date').value;
             const endDate = document.getElementById('end-date').value;
-            const activeCategoryBtn = document.querySelector('.filter-btn.active');
-            const category = activeCategoryBtn ? activeCategoryBtn.dataset.category : '';
+            const categoryFilter = document.getElementById('category-filter').value;
+            const groupFilter = document.getElementById('group-filter').value;
+                const minAmount = parseFloat(document.getElementById('min-amount').value) || 0;
+                const maxAmount = parseFloat(document.getElementById('max-amount').value) || Infinity;
 
             filteredProcurements = allProcurements.filter(procurement => {
-                // Поиск по тексту
+                    // Поиск по тексту (расширенный - по всем полям)
                 if (searchTerm) {
                     const searchInNumber = (procurement.number || '').toLowerCase().includes(searchTerm);
                     const searchInTitle = (procurement.title || '').toLowerCase().includes(searchTerm);
-                    if (!searchInNumber && !searchInTitle) return false;
+                        const searchInOrganizer = (procurement.organizer || '').toLowerCase().includes(searchTerm);
+                        const searchInDescription = (procurement.description || '').toLowerCase().includes(searchTerm);
+                        const searchInCategory = (procurement.category || '').toLowerCase().includes(searchTerm);
+                        const searchInMethod = (procurement.method || '').toLowerCase().includes(searchTerm);
+                    
+                        if (!searchInNumber && !searchInTitle && !searchInOrganizer && 
+                            !searchInDescription && !searchInCategory && !searchInMethod) {
+                            return false;
+                        }
                 }
 
                 // Фильтр по статусу
                 if (statusFilter && procurement.status !== statusFilter) return false;
 
                 // Фильтр по категории
-                if (category && procurement.category !== category) return false;
+                if (categoryFilter && procurement.category !== categoryFilter) return false;
+
+                // Фильтр по группе (ищем в полных деталях)
+                if (groupFilter) {
+                    const fullDetails = procurement.full_details || {};
+                    const procGroup = fullDetails.group || '';
+                    if (procGroup !== groupFilter) return false;
+                }
+
+                    // Фильтр по сумме
+                    const amount = parseFloat(procurement.raw_amount || procurement.amount || 0);
+                    if (amount < minAmount || amount > maxAmount) return false;
 
                 // Фильтр по дате начала
                 if (startDate && procurement.start_date < startDate) return false;
@@ -759,6 +892,35 @@
             updateStats();
         }
 
+            // Сортировка
+            function sortProcurements() {
+                const sortBy = document.getElementById('sort-select').value;
+            
+                if (!sortBy) return;
+            
+                filteredProcurements.sort((a, b) => {
+                    switch(sortBy) {
+                        case 'date-desc':
+                            return new Date(b.start_date || 0) - new Date(a.start_date || 0);
+                        case 'date-asc':
+                            return new Date(a.start_date || 0) - new Date(b.start_date || 0);
+                        case 'amount-desc':
+                            return (parseFloat(b.raw_amount || b.amount || 0)) - (parseFloat(a.raw_amount || a.amount || 0));
+                        case 'amount-asc':
+                            return (parseFloat(a.raw_amount || a.amount || 0)) - (parseFloat(b.raw_amount || b.amount || 0));
+                        case 'title-asc':
+                            return (a.title || '').localeCompare(b.title || '');
+                        case 'title-desc':
+                            return (b.title || '').localeCompare(a.title || '');
+                        default:
+                            return 0;
+                    }
+                });
+            
+                currentPage = 1;
+                displayProcurementsTable();
+            }
+
         // Показать все
         function showAll() {
             filteredProcurements = [...allProcurements];
@@ -766,6 +928,9 @@
             document.getElementById('status-filter').value = '';
             document.getElementById('start-date').value = '';
             document.getElementById('end-date').value = '';
+                document.getElementById('min-amount').value = '';
+                document.getElementById('max-amount').value = '';
+                document.getElementById('sort-select').value = '';
             document.querySelectorAll('.filter-btn').forEach(btn => btn.classList.remove('active'));
             document.querySelector('.filter-btn[data-category=""]').classList.add('active');
             
@@ -833,7 +998,11 @@
                             <div class="d-flex align-items-start">
                                 <div class="flex-grow-1">
                                     <div class="fw-semibold">${procurement.title || 'Без названия'}</div>
-                                    <small class="text-muted">${procurement.organizer || ''}</small>
+                                        <small class="text-muted">${procurement.organizer || ''}</small>
+                                        ${procurement.documents && procurement.documents.length > 0 ? 
+                                            `<br><span class="badge bg-info text-white" style="font-size: 0.7rem;">
+                                                <i class="fas fa-file-alt"></i> ${procurement.documents.length}
+                                            </span>` : ''}
                                 </div>
                                 <a href="${procurement.link}" data-procurement-link="true" target="_blank" rel="noopener noreferrer" class="ms-2" title="Открыть на сайте" style="text-decoration: none;">
                                     <i class="fas fa-external-link-alt text-primary"></i>
@@ -1038,7 +1207,13 @@
                     const p = data.procurement;
                     const structured = p.structured_details || {};
                     const basic = structured.basic_info || {};
-                    const contacts = structured.contacts || {};
+                    // Контакты могут быть массивом или объектом для обратной совместимости
+                    let contacts = {};
+                    if (Array.isArray(p.contacts) && p.contacts.length > 0) {
+                        contacts = p.contacts[0];  // Берём первый контакт
+                    } else if (typeof p.contacts === 'object') {
+                        contacts = p.contacts;
+                    }
                     const additional = structured.additional_info || '';
                     const lots = Array.isArray(p.lots) ? p.lots : [];
                     const lotRows = lots.length ? lots.map((lot, idx) => `
@@ -1116,6 +1291,26 @@
                             
                             <!-- Описание -->
                             <div class="mb-3">
+                            
+                            <!-- Группа и Категория -->
+                            <div class="row mb-3 p-3 border rounded" style="background: #f0f7ff;">
+                                <div class="col-md-6">
+                                    <div class="d-flex flex-column">
+                                        <strong class="text-primary mb-2">📁 Группа</strong>
+                                        <span class="form-control-plaintext" style="background: white; padding: 8px 12px; border-radius: 4px; border: 1px solid #dee2e6;">
+                                            ${structured.basic_info?.group || p.full_details?.group || "Не указана"}
+                                        </span>
+                                    </div>
+                                </div>
+                                <div class="col-md-6">
+                                    <div class="d-flex flex-column">
+                                        <strong class="text-primary mb-2">📋 Категория</strong>
+                                        <span class="form-control-plaintext" style="background: white; padding: 8px 12px; border-radius: 4px; border: 1px solid #dee2e6;">
+                                            ${typeof p.category === 'string' ? p.category : (p.category?.name || structured.basic_info?.category || "Не указана")}
+                                        </span>
+                                    </div>
+                                </div>
+                            </div>
                                 <h6 class="border-bottom pb-1">Описание</h6>
                                 <p class="text-muted">${structured.description || p.description || ''}</p>
                             </div>
@@ -1162,28 +1357,28 @@
                                 </div>
                             </div>
                             
-                            <!-- Контакты как на втором фото -->
+                            <!-- Контакты для связи -->
                             <div class="mb-3">
-                                <h6 class="border-bottom pb-1">Контакты для связи</h6>
-                                <div class="row">
+                                <h6 class="border-bottom pb-2 mb-3"><i class="fas fa-phone me-2"></i>Контакты для связи</h6>
+                                <div class="row g-3">
                                     <div class="col-md-6">
-                                        <div class="d-flex flex-column">
-                                            <strong>Контактное лицо:</strong>
-                                            <span class="ms-2">${contacts.name || 'Не указано'}</span>
+                                        <div class="p-2 bg-light rounded">
+                                            <strong class="text-muted d-block mb-1"><i class="fas fa-user me-1"></i>Контактное лицо:</strong>
+                                            <span>${contacts.name || 'Не указано'}</span>
                                         </div>
                                     </div>
                                     <div class="col-md-6">
-                                        <div class="d-flex flex-column">
-                                            <strong>Эл. почта:</strong>
-                                            <span class="ms-2">${contacts.email || 'Не указан'}</span>
+                                        <div class="p-2 bg-light rounded">
+                                            <strong class="text-muted d-block mb-1"><i class="fas fa-envelope me-1"></i>Эл. почта:</strong>
+                                            <span>${contacts.email || 'Не указан'}</span>
                                         </div>
                                     </div>
                                 </div>
-                                <div class="row mt-2">
+                                <div class="row g-3 mt-2">
                                     <div class="col-md-6">
-                                        <div class="d-flex flex-column">
-                                            <strong>Телефон:</strong>
-                                            <span class="ms-2">${contacts.phone || 'Не указан'}</span>
+                                        <div class="p-2 bg-light rounded">
+                                            <strong class="text-muted d-block mb-1"><i class="fas fa-phone-alt me-1"></i>Телефон:</strong>
+                                            <span>${contacts.phone || 'Не указан'}</span>
                                         </div>
                                     </div>
                                 </div>
@@ -1191,18 +1386,18 @@
 
                             <!-- Контакты площадки QPartners -->
                             <div class="mb-3">
-                                <h6 class="border-bottom pb-1">Контакты площадки (QPartners)</h6>
-                                <div class="row">
+                                <h6 class="border-bottom pb-2 mb-3"><i class="fas fa-building me-2"></i>Контакты площадки (QPartners)</h6>
+                                <div class="row g-3">
                                     <div class="col-md-6">
-                                        <div class="d-flex flex-column">
-                                            <strong>Email:</strong>
-                                            <span class="ms-2">support@qpartners.kz</span>
+                                        <div class="p-2 bg-light rounded">
+                                            <strong class="text-muted d-block mb-1"><i class="fas fa-envelope me-1"></i>Email:</strong>
+                                            <span>support@qpartners.kz</span>
                                         </div>
                                     </div>
                                     <div class="col-md-6">
-                                        <div class="d-flex flex-column">
-                                            <strong>Телефон:</strong>
-                                            <span class="ms-2">8 (8442) 44-4</span>
+                                        <div class="p-2 bg-light rounded">
+                                            <strong class="text-muted d-block mb-1"><i class="fas fa-phone-alt me-1"></i>Телефон:</strong>
+                                            <span>8 (8442) 44-4</span>
                                         </div>
                                     </div>
                                 </div>

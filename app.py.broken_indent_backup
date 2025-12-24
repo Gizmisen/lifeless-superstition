@@ -1,0 +1,2655 @@
+from flask import Flask, render_template, jsonify, send_file, request
+import os
+import json
+import requests
+from datetime import datetime
+import time
+import re
+import zipfile
+from io import BytesIO
+from urllib.parse import urljoin, unquote, quote
+import shutil
+import tempfile
+import socket
+import logging
+import base64
+from bs4 import BeautifulSoup
+import urllib3
+import asyncio
+try:
+    from playwright.async_api import async_playwright
+    PLAYWRIGHT_AVAILABLE = True
+except Exception:
+    PLAYWRIGHT_AVAILABLE = False
+    async_playwright = None
+    logger = logging.getLogger(__name__)
+    logger.info("Playwright недоступен — функции будут отключены")
+from category_normalizer import normalize_category
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.interval import IntervalTrigger
+import atexit
+import shutil
+import socket
+from config import Config
+
+# Отключаем предупреждения о SSL
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+app = Flask(__name__)
+app.config['SECRET_KEY'] = 'your-secret-key'
+
+# Настройка логирования
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
+# Загружаем конфиг
+DATA_FILE = Config.DATA_FILE
+BASE_URL = Config.BASE_URL
+API_BASE_URL = Config.API_BASE_URL
+
+# Загружаем cookies из конфига или переменных окружения
+COOKIES = Config.load_cookies()
+RUNTIME_COOKIES_FILE = 'runtime_cookies.json'
+RUNTIME_COOKIES = {}
+BEARER_TOKEN = os.getenv('BEARER_TOKEN', '')  # ✅ Сохраняем Bearer токен из переменных окружения
+RUNTIME_TOKEN_FILE = 'runtime_bearer_token.txt'
+
+def load_runtime_cookies():
+    global RUNTIME_COOKIES
+    try:
+        if os.path.exists(RUNTIME_COOKIES_FILE):
+            with open(RUNTIME_COOKIES_FILE, 'r', encoding='utf-8') as f:
+                RUNTIME_COOKIES = json.load(f)
+                logger.info(f"✅ Загружены runtime cookies: {list(RUNTIME_COOKIES.keys())}")
+    except Exception as e:
+        logger.warning(f"Не удалось загрузить runtime cookies: {e}")
+
+def save_runtime_cookies(cookies: dict):
+    global RUNTIME_COOKIES
+    try:
+        RUNTIME_COOKIES = cookies or {}
+        with open(RUNTIME_COOKIES_FILE, 'w', encoding='utf-8') as f:
+            json.dump(RUNTIME_COOKIES, f, ensure_ascii=False, indent=2)
+        logger.info(f"✅ Runtime cookies сохранены: {list(RUNTIME_COOKIES.keys())}")
+    except Exception as e:
+        logger.error(f"Ошибка сохранения runtime cookies: {e}")
+
+def load_runtime_token():
+    """Загружает Bearer токен из файла и применяет к сессии (если найден)."""
+    global BEARER_TOKEN
+    try:
+        if not BEARER_TOKEN and os.path.exists(RUNTIME_TOKEN_FILE):
+            with open(RUNTIME_TOKEN_FILE, 'r', encoding='utf-8') as f:
+                token = f.read().strip()
+                if token:
+                    BEARER_TOKEN = token
+                    session.headers.update({'Authorization': f'Bearer {BEARER_TOKEN}'})
+                    logger.info("✅ Загружен Bearer токен из файла runtime_bearer_token.txt")
+    except Exception as e:
+        logger.warning(f"Не удалось загрузить Bearer токен из файла: {e}")
+
+def save_runtime_token(token: str):
+    """Сохраняет Bearer токен в файл для устойчивости в потоках и между перезапусками."""
+    try:
+        with open(RUNTIME_TOKEN_FILE, 'w', encoding='utf-8') as f:
+            f.write(token or '')
+        logger.info("💾 Bearer токен сохранён в runtime_bearer_token.txt")
+    except Exception as e:
+        logger.error(f"Ошибка сохранения Bearer токена: {e}")
+
+@app.route('/api/admin/bearer', methods=['POST'])
+def api_admin_set_bearer():
+    """Админ-эндпоинт: принять/обновить Bearer токен для авторизованных запросов к API."""
+    global BEARER_TOKEN
+    try:
+        payload = request.get_json(silent=True) or {}
+        token = ''
+        if isinstance(payload, dict):
+            token = payload.get('token') or payload.get('bearer') or payload.get('Authorization') or ''
+            # Если прислали в формате "Bearer <token>", вырежем префикс
+            if isinstance(token, str) and token.lower().startswith('bearer '):
+                token = token.split(' ', 1)[1].strip()
+        if not token:
+            return jsonify({"success": False, "error": "token is required"}), 400
+
+        BEARER_TOKEN = token
+        # Немедленно обновим заголовки сессии
+        session.headers.update({'Authorization': f'Bearer {BEARER_TOKEN}'})
+        # И сохраним на диск, чтобы фоновые потоки и перезапуски видели актуальный токен
+        save_runtime_token(BEARER_TOKEN)
+        logger.info("✅ Bearer токен обновлён через /api/admin/bearer")
+        return jsonify({"success": True})
+    except Exception as e:
+        logger.error(f"Ошибка обновления Bearer токена: {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
+
+# Статус парсинга для отслеживания
+parsing_status = {
+    'is_parsing': False,
+    'progress': 0,
+    'total': 0,
+    'current': 0,
+    'message': '',
+    'start_time': None,
+    'estimated_time': 0
+}
+
+# Создаем сессию
+session = requests.Session()
+session.headers.update({
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    'Accept': 'application/json, text/plain, */*',
+    'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.8',
+    'Referer': 'https://qpartners.kz/',
+    'Origin': 'https://qpartners.kz',
+})
+session.verify = False
+
+def get_auth_headers():
+    """Возвращает заголовки с Bearer токеном для API запросов"""
+    global BEARER_TOKEN
+    if not BEARER_TOKEN:
+        # 1) Попробуем из окружения
+        BEARER_TOKEN = os.getenv('BEARER_TOKEN', '')
+    if not BEARER_TOKEN:
+        # 2) Попробуем подгрузить из runtime файла
+        load_runtime_token()
+    
+    headers = {}
+    if BEARER_TOKEN:
+        headers['Authorization'] = f'Bearer {BEARER_TOKEN}'
+    
+    return headers
+
+def setup_authentication():
+    """Настраиваем авторизацию через cookies и Bearer токен"""
+    global BEARER_TOKEN
+    try:
+        # Подгружаем runtime cookies
+        load_runtime_cookies()
+        # Добавляем cookies в сессию (сначала из конфигурации, затем runtime)
+        merged = {}
+        merged.update(COOKIES or {})
+        merged.update(RUNTIME_COOKIES or {})
+        for name, value in merged.items():
+            session.cookies.set(name, value, domain='.qpartners.kz')
+        
+        logger.info("✅ Cookies добавлены в сессию")
+        
+        # ✅ ДОБАВЛЯЕМ BEARER ТОКЕН ДЛЯ API
+        # Используем глобальную переменную BEARER_TOKEN или получаем из окружения/файла
+        if not BEARER_TOKEN:
+            BEARER_TOKEN = os.getenv('BEARER_TOKEN', '')
+        if not BEARER_TOKEN:
+            load_runtime_token()
+        
+        if BEARER_TOKEN:
+            session.headers.update({'Authorization': f'Bearer {BEARER_TOKEN}'})
+            logger.info("✅ Bearer токен добавлен в заголовки сессии")
+        else:
+            logger.warning("⚠️ BEARER_TOKEN не установлен!")
+        
+        # Проверяем авторизацию
+        test_url = f"{API_BASE_URL}/api/public/trade/buys"
+        auth_headers = get_auth_headers()
+        response = session.get(test_url, params={"page": 1, "per_page": 1}, headers=auth_headers, timeout=10)
+        
+        if response.status_code == 200:
+            logger.info("✅ Авторизация успешна! API доступен")
+            return True
+        else:
+            logger.error(f"❌ Ошибка авторизации: {response.status_code}")
+            return False
+            
+    except Exception as e:
+        logger.error(f"❌ Ошибка настройки авторизации: {e}")
+        return False
+
+@app.route('/api/admin/cookies', methods=['POST'])
+def api_admin_set_cookies():
+    """Админ-эндпоинт: принять cookies и сохранить для авторизованных запросов."""
+    try:
+        payload = request.get_json(silent=True) or {}
+        # Поддержка двух форматов: {name: value} и rawHeader
+        cookies_dict = {}
+        if isinstance(payload, dict):
+            if 'rawHeader' in payload and isinstance(payload['rawHeader'], str):
+                # Парсим строку формата: "name=value; name2=value2; ..."
+                parts = [p.strip() for p in payload['rawHeader'].split(';') if p.strip()]
+                for part in parts:
+                    if '=' in part:
+                        k, v = part.split('=', 1)
+                        cookies_dict[k.strip()] = v.strip()
+            else:
+                # Считаем, что это словарь cookies
+                for k, v in payload.items():
+                    if isinstance(v, str):
+                        cookies_dict[k] = v
+        if not cookies_dict:
+            return jsonify({"success": False, "message": "Не переданы cookies"}), 400
+
+        save_runtime_cookies(cookies_dict)
+        # Мгновенно перезагружаем авторизацию
+        ok = setup_authentication()
+        return jsonify({"success": True, "cookies": list(cookies_dict.keys()), "auth_ok": ok})
+    except Exception as e:
+        logger.error(f"Ошибка установки cookies: {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
+
+def parse_contacts_from_soup(soup):
+    """
+    УЛУЧШЕННЫЙ парсинг контактов для связи с сайта Кармета (KaRMeta).
+    Множество стратегий + агрессивный поиск паттернов.
+    """
+    contacts = {
+        'name': 'Не указано',
+        'email': 'Не указан',
+        'phone': 'Не указан'
+    }
+    
+    try:
+        all_text = soup.get_text(separator='\n', strip=True)
+        logger.info(f"🔍 Начинаем парсинг контактов. Длина текста: {len(all_text)} символов")
+        
+        # ===== СТРАТЕГИЯ 0: ПОИСК КОНТАКТНОГО БЛОКА (новая, более агрессивная) =====
+        contact_box = None
+        
+        # Ищем ЛЮБОЙ элемент, который содержит "Контакты для связи"
+        for elem in soup.find_all(True):  # найти все элементы
+            elem_text = elem.get_text(strip=True).lower()
+            if 'контакты для связи' in elem_text:
+                logger.info(f"📍 Найден элемент с 'Контакты для связи': {elem.name}")
+                # Берём либо сам элемент, либо его ближайшего соседа
+                contact_box = elem
+                break
+        
+        # Если не нашли по тексту, ищем по структуре (div/section с контактной информацией)
+        if not contact_box:
+            for elem in soup.find_all(['div', 'section', 'article']):
+                elem_text = elem.get_text(separator=' ', strip=True)
+                # Признаки контактного блока: много email/телефонов и небольшой размер текста
+                email_count = len(re.findall(r'[\w\.-]+@[\w\.-]+\.\w+', elem_text))
+                phone_count = len(re.findall(r'\+?7[\s\-]?\(?\d{3}\)?[\s\-]?\d{2,3}[\s\-]?\d{2}[\s\-]?\d{2}', elem_text))
+                
+                if (email_count > 0 or phone_count > 0) and 100 < len(elem_text) < 2000:
+                    contact_box = elem
+                    logger.info(f"📍 Найден потенциальный контактный блок (email: {email_count}, phone: {phone_count})")
+                    break
+        
+        # Если нашли контактный бокс, парсим из него АГРЕССИВНО
+        if contact_box:
+            box_text = contact_box.get_text(separator='\n', strip=True)
+            logger.info(f"📦 Контактный блок найден. Текст (первые 300 символов):\n{box_text[:300]}")
+            
+            # --- ИМЕНА (несколько стратегий) ---
+            # 1. Заглавные буквы: "ИМЯ ФАМИЛИЯ"
+            name_matches = re.findall(r'\b([А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+(?:\s+[А-ЯЁ][а-яё]+)?)\b', box_text)
+            if name_matches:
+                # Берём первое найденное имя (не фильтруя по длине)
+                candidates = [n for n in name_matches if len(n.split()) >= 2 and len(n) < 100]
+                if candidates:
+                    contacts['name'] = candidates[0].strip()
+                    logger.info(f"✅ ИМЕНА НАЙДЕНЫ: {candidates[:3]}")
+                    logger.info(f"✅ Выбрано имя: {contacts['name']}")
+            
+            # 2. Поиск в строках вроде "Контактное лицо: ИМЯ" или просто "ИМЯ:"
+            if contacts['name'] == 'Не указано':
+                name_from_label = re.search(
+                    r'(?:контактное\s+лицо|контакт|лицо)\s*[:\-]?\s*([А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+)',
+                    box_text, re.IGNORECASE
+                )
+                if name_from_label:
+                    contacts['name'] = name_from_label.group(1).strip()
+                    logger.info(f"✅ Имя из метки: {contacts['name']}")
+            
+            # --- EMAIL (несколько стратегий) ---
+            # 1. Явные ссылки mailto:
+            for a in contact_box.find_all('a'):
+                href = a.get('href', '')
+                if href.startswith('mailto:'):
+                    email = href.replace('mailto:', '').strip()
+                    if 'qpartners' not in email.lower() and 'support' not in email.lower():
+                        contacts['email'] = email
+                        logger.info(f"✅ Email из mailto: {contacts['email']}")
+                        break
+            
+            # 2. Текстовый поиск всех email в блоке
+            if contacts['email'] == 'Не указан':
+                emails = re.findall(r'[\w\.-]+@[\w\.-]+\.\w+', box_text)
+                valid_emails = [e for e in emails if 'qpartners' not in e.lower() and 'support' not in e.lower()]
+                if valid_emails:
+                    contacts['email'] = valid_emails[0]
+                    logger.info(f"✅ Email из текста (найдено {len(emails)}): {contacts['email']}")
+            
+            # --- ТЕЛЕФОН (несколько стратегий) ---
+            # 1. Явные ссылки tel:
+            for a in contact_box.find_all('a'):
+                href = a.get('href', '')
+                if href.startswith('tel:'):
+                    contacts['phone'] = href.replace('tel:', '').strip()
+                    logger.info(f"✅ Телефон из tel: {contacts['phone']}")
+                    break
+            
+            # 2. Текстовый поиск телефонов (УЛУЧШЕННЫЙ REGEX)
+            if contacts['phone'] == 'Не указан':
+                # Ищем телефоны в различных форматах: +7 XXX XX-XX-XX, +7(XXX)XX-XX-XX, итд
+                phones = re.findall(
+                    r'\+7\s?\d{3,4}[\s\-]?\d{2,3}[\s\-]?\d{2}[\s\-]?\d{2}|\+?7[\s\-]?\(?\d{3}\)?[\s\-]?\d{2,3}[\s\-]?\d{2}[\s\-]?\d{2}',
+                    box_text
+                )
+                if phones:
+                    contacts['phone'] = phones[0].strip()
+                    logger.info(f"✅ Телефон из текста (найдено {len(phones)}): {contacts['phone']}")
+        
+        # ===== СТРАТЕГИЯ 1: ГЛОБАЛЬНЫЙ ПОИСК В ПОЛНОМ ТЕКСТЕ (если что-то не нашли) =====
+        logger.info(f"🔄 После поиска в контактном блоке: {contacts}")
+        
+        # Глобальный поиск ИМЕНИ (если не нашли в блоке)
+        if contacts['name'] == 'Не указано':
+            logger.info("🔍 Ищем имя в полном тексте...")
+            # Ищем все пары слов заглавными буквами
+            all_names = re.findall(r'\b([А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+(?:\s+[А-ЯЁ][а-яё]+)?)\b', all_text)
+            # Фильтруем неправдоподобные (очень длинные или короткие)
+            valid_names = [n for n in all_names if 5 < len(n) < 50 and len(n.split()) >= 2]
+            if valid_names:
+                # Берём то имя, которое появляется ближе к "Контакты"
+                contacts_idx = all_text.lower().find('контакты')
+                if contacts_idx != -1:
+                    for name in valid_names:
+                        name_idx = all_text.find(name)
+                        if contacts_idx < name_idx < contacts_idx + 1000:
+                            contacts['name'] = name
+                            logger.info(f"✅ Имя из полного текста: {contacts['name']}")
+                            break
+                if contacts['name'] == 'Не указано' and valid_names:
+                    contacts['name'] = valid_names[0]
+                    logger.info(f"✅ Имя (fallback): {contacts['name']}")
+        
+        # Глобальный поиск EMAIL (если не нашли)
+        if contacts['email'] == 'Не указан':
+            logger.info("🔍 Ищем email в полном тексте...")
+            all_emails = re.findall(r'[\w\.-]+@[\w\.-]+\.\w+', all_text)
+            valid_emails = [e for e in all_emails if 'qpartners' not in e.lower() and 'support' not in e.lower()]
+            if valid_emails:
+                contacts['email'] = valid_emails[0]
+                logger.info(f"✅ Email из полного текста: {contacts['email']}")
+        
+        # Глобальный поиск ТЕЛЕФОНА (если не нашли)
+        if contacts['phone'] == 'Не указан':
+            logger.info("🔍 Ищем телефон в полном тексте...")
+            all_phones = re.findall(
+                r'\+7\s?\d{3,4}[\s\-]?\d{2,3}[\s\-]?\d{2}[\s\-]?\d{2}|\+?7[\s\-]?\(?\d{3}\)?[\s\-]?\d{2,3}[\s\-]?\d{2}[\s\-]?\d{2}',
+                all_text
+            )
+            if all_phones:
+                contacts['phone'] = all_phones[0].strip()
+                logger.info(f"✅ Телефон из полного текста: {contacts['phone']}")
+        
+        # Финальный статус
+        # Если не удалось найти ни email, ни телефон, не подставляем сомнительное имя
+        if (not contacts.get('email') or contacts.get('email') == 'Не указан') and \
+           (not contacts.get('phone') or contacts.get('phone') == 'Не указан'):
+            contacts['name'] = 'Не указано'
+
+        logger.info(f"🎯 ИТОГОВЫЕ КОНТАКТЫ: {contacts}")
+            
+    except Exception as e:
+        logger.error(f"❌ Ошибка при парсинге контактов: {e}", exc_info=True)
+    
+    return contacts
+
+
+async def get_contacts_with_playwright(trade_id):
+    """
+    Получить контакты используя Playwright для полного JS-рендеринга страницы.
+    Это позволяет загрузить динамически подгружаемые контакты.
+    """
+    if not PLAYWRIGHT_AVAILABLE:
+        logger.info("Playwright недоступен — пропускаю рендер")
+        return {'name': 'Не указано', 'email': 'Не указан', 'phone': 'Не указан'}
+    url = f'https://qpartners.kz/public/buys/show/{trade_id}'
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True)
+            context = await browser.new_context(ignore_https_errors=True)
+            
+            # Добавляем cookies
+            cookies_list = [
+                {'name': k, 'value': v, 'domain': 'qpartners.kz', 'path': '/'}
+                for k, v in COOKIES.items()
+            ]
+            if cookies_list:
+                await context.add_cookies(cookies_list)
+            
+            page = await context.new_page()
+            await page.set_viewport_size({"width": 1920, "height": 1080})
+            
+            logger.info(f"🌐 Playwright: загружаю {url}")
+            await page.goto(url, wait_until='networkidle', timeout=30000)
+            
+            # Ждём динамической загрузки (максимум 15 сек)
+            await page.wait_for_timeout(15000)
+            
+            # Получаем HTML после рендеринга
+            html = await page.content()
+            
+            # Парсим контакты из HTML
+            soup = BeautifulSoup(html, 'html.parser')
+            contacts = parse_contacts_from_soup(soup)
+            
+            await browser.close()
+            return contacts
+            
+    except Exception as e:
+        logger.error(f"❌ Ошибка Playwright для {trade_id}: {e}", exc_info=True)
+        return {'name': 'Ошибка', 'email': str(e)[:50], 'phone': ''}
+
+
+def fetch_contacts_for_procurement_authenticated(trade_id):
+    """Возвращает контакты для связи для закупки. Приоритет: API → HTML → значения по умолчанию"""
+    try:
+        # ✅ ПРИОРИТЕТ 1: Получаем контакты из API (поле 'user') - САМЫЙ НАДЕЖНЫЙ ИСТОЧНИК
+        logger.info(f"🔍 Пытаюсь получить контакты из API для {trade_id}...")
+        setup_authentication()
+        api_url = f"{API_BASE_URL}/api/public/trade/buys/{trade_id}"
+        try:
+            auth_headers = get_auth_headers()
+            api_response = session.get(api_url, headers=auth_headers, timeout=10)
+            logger.debug(f"API статус для {trade_id}: {api_response.status_code}")
+            if api_response.status_code == 200:
+                api_data = api_response.json()
+                logger.debug(f"API данные для {trade_id} содержит ключи: {list(api_data.keys()) if isinstance(api_data, dict) else 'Not dict'}")
+                if isinstance(api_data, dict) and 'data' in api_data:
+                    api_data = api_data['data']
+                    logger.debug(f"После распаковки 'data': ключи {list(api_data.keys()) if isinstance(api_data, dict) else 'Not dict'}")
+                
+                logger.debug(f"Проверяю: isinstance(api_data, dict)={isinstance(api_data, dict)}, api_data.get('user')={api_data.get('user') if isinstance(api_data, dict) else 'N/A'}")
+                if isinstance(api_data, dict) and api_data.get('user') and isinstance(api_data.get('user'), dict):
+                    user_info = api_data['user']
+                    full_name = user_info.get('full_name', '').strip()
+                    email = user_info.get('email', '').strip()
+                    phone = user_info.get('phone', '').strip()
+                    
+                    logger.debug(f"User info: full_name='{full_name}', email='{email}'")
+                    if full_name:  # Только если есть имя
+                        contacts = {
+                            'name': full_name or 'Не указано',
+                            'email': email or 'Не указан',
+                            'phone': phone or 'Не указан'
+                        }
+                        logger.info(f"✅ Контакты из API (поле user): {contacts['name']}, {contacts['email']}")
+                        return contacts
+                else:
+                    logger.debug(f"Условие user не прошло проверку!")
+        except Exception as api_err:
+            logger.debug(f"API запрос ошибка для {trade_id}: {api_err}")
+        
+        # ✅ ПРИОРИТЕТ 2: Получаем контакты из HTML (если API не дал данные)
+        logger.info(f"📄 Пытаюсь получить контакты из HTML для {trade_id}...")
+        page_url = f"{BASE_URL}/public/buys/show/{trade_id}"
+        logger.info(f"🔐 Загружаю HTML: {page_url}")
+
+        resp = session.get(page_url, timeout=15)
+        if resp.status_code != 200:
+            logger.warning(f"⚠️ Страница {trade_id} недоступна: {resp.status_code}")
+            return {
+                'name': 'Не указано',
+                'email': 'Не указан',
+                'phone': 'Не указан'
+            }
+
+        soup = BeautifulSoup(resp.text, 'html.parser')
+
+        # Инициализируем переменную контактов
+        contacts = {'name': 'Не указано', 'email': 'Не указан', 'phone': 'Не указан'}
+        
+        # Поиск заголовка "Контакты для связи"
+        heading = None
+        for tag in soup.find_all(['h3', 'h4', 'h5', 'strong', 'b']):
+            txt = tag.get_text(strip=True).lower()
+            if 'контакты для связи' in txt:
+                heading = tag
+                logger.info(f"📍 Найден заголовок 'Контакты для связи'")
+                break
+
+        if heading:
+            container = heading.parent if heading.parent else heading
+            block_text = container.get_text(separator='\n', strip=True)
+
+            # Имя: ищем по паттерну ФИО (Кириллица)
+            name_match = re.search(r'(?:контактное\s+лицо|контакт|лицо)\s*[:\-]?\s*([А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+(?:\s+[А-ЯЁ][а-яё]+)?)', block_text, re.IGNORECASE)
+            if name_match:
+                contacts['name'] = name_match.group(1).strip()
+            else:
+                # Если не нашли с метками, ищем первую ФИО в блоке
+                name_candidates = re.findall(r'\b([А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+(?:\s+[А-ЯЁ][а-яё]+)?)\b', block_text)
+                if name_candidates:
+                    contacts['name'] = name_candidates[0].strip()
+
+            # Email: исключаем qpartners (служебный)
+            emails = re.findall(r'[\w\.-]+@[\w\.-]+\.\w+', block_text)
+            emails = [e for e in emails if 'qpartners' not in e.lower()]
+            if emails:
+                contacts['email'] = emails[0]
+
+            # Телефон
+            phones = re.findall(r'\+7\s?\d{3,4}[\s\-]?\d{2,3}[\s\-]?\d{2}[\s\-]?\d{2}|\+?7[\s\-]?\(?\d{3}\)?[\s\-]?\d{2,3}[\s\-]?\d{2}[\s\-]?\d{2}', block_text)
+            if phones:
+                contacts['phone'] = phones[0].strip()
+
+        # Расширенный парсинг, если не нашли
+        if (contacts.get('email') in (None, '', 'Не указан')) and (contacts.get('phone') in (None, '', 'Не указан')):
+            logger.info(f"📊 Расширенный парсинг для {trade_id}...")
+            contacts = parse_contacts_from_soup(soup)
+
+        logger.info(f"📞 Итоговые контакты для {trade_id}: {contacts}")
+        return contacts
+        
+    except Exception as e:
+        logger.error(f"❌ Критическая ошибка получения контактов для {trade_id}: {e}", exc_info=True)
+        return {
+            'name': 'Не указано',
+            'email': 'Не указан',
+            'phone': 'Не указан'
+        }
+
+
+
+
+
+
+# ========== АВТООБНОВЛЕНИЕ ==========
+def auto_refresh_cache():
+    """Фоновое обновление кэша закупок каждые 3 часа"""
+    global parsing_status
+    
+    # Проверяем что не идет другой парсинг
+    if parsing_status.get('is_parsing'):
+        logger.warning("⚠️ Парсинг уже запущен, пропускаем автообновление")
+        return
+    
+    try:
+        logger.info("🔄 Начинаем автоматическое обновление реестра...")
+        
+        # Запускаем парсинг
+        new_data = fetch_procurements_from_api(fast_mode=False, max_pages=None)
+        
+        if new_data:
+            save_cache(new_data)
+            logger.info(f"✅ Автообновление завершено: загружено {len(new_data)} закупок")
+        else:
+            logger.warning("⚠️ Автообновление не получило данных")
+            
+    except Exception as e:
+        logger.error(f"❌ Ошибка автообновления: {e}", exc_info=True)
+    finally:
+        parsing_status['is_parsing'] = False
+        parsing_status['message'] = 'Автообновление завершено'
+
+def save_cache(data):
+    try:
+        with open(DATA_FILE, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        logger.info(f"✅ Кэш сохранен: {len(data)} записей")
+        return True
+    except Exception as e:
+        logger.error(f"❌ Ошибка сохранения кэша: {e}")
+        return False
+
+def load_cache():
+    if os.path.exists(DATA_FILE):
+        try:
+            with open(DATA_FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+                # Поддержка обоих форматов: старый (список) и новый ({"data": список})
+                if isinstance(data, dict) and "data" in data:
+                    data = data["data"]
+                if isinstance(data, list):
+                    logger.info(f"✅ Кэш загружен: {len(data)} записей")
+                    return data
+                else:
+                    logger.warning(f"⚠️ Неожиданный формат кэша: {type(data)}")
+                    return []
+        except Exception as e:
+            logger.error(f"❌ Ошибка загрузки кэша: {e}")
+    return []
+
+def fetch_categories_from_api():
+    """Получаем список категорий из API Кармета"""
+    logger.info("🏷️ Загружаем категории из API...")
+    categories = []
+    
+    try:
+        setup_authentication()
+        auth_headers = get_auth_headers()
+        
+        # Пытаемся получить категории из API
+        urls_to_try = [
+            f"{API_BASE_URL}/api/public/trade/buys/categories",
+            f"{API_BASE_URL}/api/trade/buys/categories",
+            f"{API_BASE_URL}/api/categories",
+        ]
+        
+        for api_url in urls_to_try:
+            try:
+                logger.info(f"📡 Пытаемся: {api_url}")
+                response = session.get(api_url, headers=auth_headers, timeout=10)
+                
+                if response.status_code == 200:
+                    data = response.json()
+                    
+                    # Проверяем разные форматы ответа
+                    if isinstance(data, dict):
+                        items = data.get('data', data.get('categories', data.get('items', [])))
+                    else:
+                        items = data
+                    
+                    if items:
+                        logger.info(f"✅ Получено {len(items)} категорий из {api_url}")
+                        
+                        for item in items:
+                            if isinstance(item, dict):
+                                cat_name = item.get('name') or item.get('title') or item.get('text')
+                                cat_id = item.get('id')
+                                if cat_name:
+                                    categories.append({
+                                        'id': cat_id,
+                                        'name': cat_name,
+                                        'icon': '🏷️'
+                                    })
+                        
+                        if categories:
+                            logger.info(f"✅ Найдено {len(categories)} категорий")
+                            return categories
+                            
+            except Exception as e:
+                logger.debug(f"Попытка {api_url} не удалась: {e}")
+                continue
+        
+        # Если прямой API недоступен, парсим из HTML страницы
+        logger.info("🔄 API категорий недоступен, пытаемся парсинг HTML...")
+        html_response = session.get(f"{BASE_URL}/public/buys", timeout=15)
+        if html_response.status_code == 200:
+            soup = BeautifulSoup(html_response.content, 'html.parser')
+            # Ищем селекты или фильтры с категориями
+            category_elements = soup.select('[data-category], .category-filter, .category-btn')
+            
+            for elem in category_elements:
+                cat_name = elem.get_text(strip=True)
+                if cat_name and cat_name != 'Все':
+                    categories.append({
+                        'id': len(categories),
+                        'name': cat_name,
+                        'icon': '🏷️'
+                    })
+        
+    except Exception as e:
+        logger.error(f"❌ Ошибка получения категорий: {e}")
+    
+    # Если ничего не получилось, возвращаем категории по умолчанию
+    if not categories:
+        logger.warning("⚠️ Используем категории по умолчанию")
+        categories = [
+            {'id': 1, 'name': 'Технологические и сырьевые материалы', 'icon': '⚙️'},
+            {'id': 2, 'name': 'Вспомогательные и строительные материалы', 'icon': '🏗️'},
+            {'id': 3, 'name': 'Запасные части к автотранспорту', 'icon': '🚗'},
+            {'id': 4, 'name': 'Работы и услуги', 'icon': '💼'},
+            {'id': 5, 'name': 'Прочее', 'icon': '📦'}
+        ]
+    
+    return categories
+
+def fetch_groups_from_api():
+    """Получаем список групп товаров из API"""
+    logger.info("📂 Загружаем группы товаров из API...")
+    groups = []
+    
+    try:
+        setup_authentication()
+        auth_headers = get_auth_headers()
+        
+        # Пытаемся получить группы
+        urls_to_try = [
+            f"{API_BASE_URL}/api/public/trade/buys/groups",
+            f"{API_BASE_URL}/api/trade/buys/groups",
+            f"{API_BASE_URL}/api/groups",
+        ]
+        
+        for api_url in urls_to_try:
+            try:
+                logger.info(f"📡 Пытаемся: {api_url}")
+                response = session.get(api_url, headers=auth_headers, timeout=10)
+                
+                if response.status_code == 200:
+                    data = response.json()
+                    
+                    if isinstance(data, dict):
+                        items = data.get('data', data.get('groups', data.get('items', [])))
+                    else:
+                        items = data
+                    
+                    if items:
+                        logger.info(f"✅ Получено {len(items)} групп из {api_url}")
+                        
+                        for item in items:
+                            if isinstance(item, dict):
+                                group_name = item.get('name') or item.get('title') or item.get('text')
+                                group_id = item.get('id')
+                                if group_name:
+                                    groups.append({
+                                        'id': group_id,
+                                        'name': group_name,
+                                        'icon': '📂'
+                                    })
+                        
+                        if groups:
+                            logger.info(f"✅ Найдено {len(groups)} групп")
+                            return groups
+                            
+            except Exception as e:
+                logger.debug(f"Попытка {api_url} не удалась: {e}")
+                continue
+        
+    except Exception as e:
+        logger.error(f"❌ Ошибка получения групп: {e}")
+    
+    return groups
+
+def fetch_procurements_from_api(fast_mode=False, max_pages=None):
+    """Получаем данные закупок через API с авторизацией
+    
+    Args:
+        fast_mode (bool): Если True, пропускает получение документов и полных деталей
+        max_pages (int): Максимум страниц для парсинга (None = все)
+    """
+    global parsing_status
+    
+    logger.info("🚀 Загружаем данные через API...")
+    if fast_mode:
+        logger.info("⚡ БЫСТРЫЙ РЕЖИМ ВКЛЮЧЕН - документы не будут загружены")
+    
+    parsing_status['is_parsing'] = True
+    parsing_status['progress'] = 0
+    parsing_status['message'] = 'Инициализация парсинга...'
+    parsing_status['start_time'] = time.time()
+    
+    # Настраиваем авторизацию
+    is_authenticated = setup_authentication()
+    
+    if not is_authenticated:
+        logger.error("❌ Не удалось авторизоваться. Проверь cookies.")
+        parsing_status['is_parsing'] = False
+        return []
+    
+    all_data = []
+    page = 1
+    per_page = 20
+    total_items_processed = 0
+
+    while True:
+        # Проверяем лимит страниц
+        if max_pages and page > max_pages:
+            logger.info(f"📊 Достигнут лимит страниц: {max_pages}")
+            break
+        
+        try:
+            url = f"{API_BASE_URL}/api/public/trade/buys"
+            params = {"page": page, "per_page": per_page}
+            
+            logger.info(f"📄 Запрашиваем страницу {page}...")
+            auth_headers = get_auth_headers()
+            response = session.get(url, params=params, headers=auth_headers, timeout=30)
+            
+            if response.status_code == 401:
+                logger.error("❌ Ошибка 401 - Требуется авторизация!")
+                break
+            elif response.status_code != 200:
+                logger.error(f"❌ Ошибка {response.status_code} при запросе страницы {page}")
+                break
+            
+            data = response.json()
+            if not data or 'data' not in data or not data['data']:
+                logger.info("📭 Больше нет данных")
+                break
+            
+            items = data['data']
+            logger.info(f"✅ Страница {page}: {len(items)} закупок")
+            
+            for item in items:
+                try:
+                    trade_id = item.get('id', '')
+                    logger.info(f"🔍 Обрабатываем закупку {trade_id}...")
+                    
+                    # Обновляем статус парсинга
+                    total_items_processed += 1
+                    parsing_status['current'] = total_items_processed
+                    parsing_status['total'] = len(all_data) + len(items)  # Приблизительно
+                    if parsing_status['total'] > 0:
+                        parsing_status['progress'] = int((total_items_processed / parsing_status['total']) * 100)
+                    parsing_status['message'] = f'Обработка закупки {trade_id}... ({total_items_processed} из ~{parsing_status["total"]})'
+                    
+                    # В БЫСТРОМ РЕЖИМЕ пропускаем документы, но ВСЕГДА получаем группу/категорию
+                    if fast_mode:
+                        documents = []
+                        
+                        # ✅ Извлекаем группу/категорию из API ПЕРВЫЙ ПРИОРИТЕТ
+                        full_details = {}
+                        if item.get('category') and isinstance(item['category'], dict):
+                            cat_obj = item['category']
+                            if cat_obj.get('parent') and isinstance(cat_obj['parent'], dict):
+                                full_details['group'] = cat_obj['parent'].get('name', '')
+                            full_details['category'] = cat_obj.get('name', '')
+                        
+                        # ✅ ЕСЛИ категории нет в API, получаем ее из HTML страницы (быстрый парсинг)
+                        if not full_details.get('group'):
+                            try:
+                                setup_authentication()
+                                page_url = f"{BASE_URL}/public/buys/show/{trade_id}"
+                                response = session.get(page_url, timeout=10)
+                                if response.status_code == 200:
+                                    soup = BeautifulSoup(response.text, 'html.parser')
+                                    
+                                    # Ищем группу на странице (быстро, без полного парсинга)
+                                    for elem in soup.find_all(['div', 'span', 'p']):
+                                        text = elem.get_text(" ", strip=True)
+                                        if 'группа' in text.lower() and ':' in text:
+                                            val = text.split(':', 1)[1].strip()[:100]
+                                            if val and val != 'Группа':
+                                                full_details['group'] = val
+                                                break
+                            except Exception as e:
+                                logger.debug(f"Не удалось получить группу из HTML для {trade_id}: {e}")
+                        
+                        logger.info(f"⚡ Быстрый режим: пропускаем документы для {trade_id}")
+                    else:
+                        # Получаем документы с авторизацией - КАЖДУЮ ЗАКУПКУ ОТДЕЛЬНО!
+                        documents = fetch_documents_for_procurement_authenticated(trade_id)
+                        
+                        # Получаем полные детали со страницы
+                        full_details = fetch_procurement_full_details(trade_id)
+                    
+                    # Используем даты с публичной страницы, если они найдены
+                    sd = full_details.get('start_date') if isinstance(full_details, dict) and full_details.get('start_date') else parse_and_format_date(item.get('start_date', ''))
+                    ed = full_details.get('end_date') if isinstance(full_details, dict) and full_details.get('end_date') else parse_and_format_date(item.get('end_date', ''))
+
+                    # Гарантируем, что даты - это строки, а не None
+                    sd = sd if sd and str(sd) != 'None' else ''
+                    ed = ed if ed and str(ed) != 'None' else ''
+                    # Получаем категорию из API или полных деталей
+                    category = ''
+                    if item.get('category'):
+                        if isinstance(item['category'], dict):
+                            category = item['category'].get('name', '')
+                        else:
+                            category = str(item['category'])
+                    
+                    if not category and isinstance(full_details, dict):
+                        if full_details.get('category'):
+                            if isinstance(full_details['category'], dict):
+                                category = full_details['category'].get('name', '')
+                            else:
+                                category = str(full_details['category'])
+                    
+                    if not category:
+                        category = 'Прочее'
+
+                    # Извлекаем группу из full_details или API
+                    group = full_details.get('group', '') if isinstance(full_details, dict) else ''
+                    
+                        # ✅ НОВАЯ ЛОГИКА: Контакты организатора закупки (АО Qarmet)
+                        # API QPartners не возвращает контакты пользователей в публичных данных
+                        # Формируем служебные контакты на основе организатора
+                        contacts = []
+                    
+                        # Пробуем получить user из API item (если есть)
+                        if item.get('user') and isinstance(item['user'], dict):
+                            user_info = item['user']
+                            contact_obj = {
+                                'name': user_info.get('full_name', ''),
+                                'email': user_info.get('email', ''),
+                                'phone': user_info.get('phone', ''),
+                                'position': 'Специалист по закупкам'
+                            }
+                            if contact_obj['name']:
+                                contacts.append(contact_obj)
+                    
+                        # В полном режиме: проверяем full_details
+                        if not fast_mode and isinstance(full_details, dict):
+                            if full_details.get('contacts'):
+                                fd_contacts = full_details['contacts']
+                                if isinstance(fd_contacts, list):
+                                    contacts = fd_contacts
+                                elif isinstance(fd_contacts, dict):
+                                    contacts = [fd_contacts]
+                    
+                        # ✅ FALLBACK: Если контактов нет, добавляем общие контакты АО Qarmet
+                        if not contacts:
+                            organizer_name = item.get("organizer", {}).get("name", "АО QARMET") if isinstance(item.get("organizer"), dict) else "АО QARMET"
+                            contacts = [{
+                                'name': 'Отдел закупок АО Qarmet',
+                                'email': 'zakup@qarmet.kz',
+                                'phone': '+7 (701) 747-44-44',
+                                'position': 'Общая информация',
+                                'note': 'Для получения контактной информации обратитесь через систему QPartners после авторизации'
+                            }]
+                    
+                    procurement = {
+                        "id": str(trade_id),
+                        "number": item.get("code", item.get("number", "")),
+                        "title": item.get("name", ""),
+                        "amount": item.get("amount", ""),
+                        "method": item.get("method", {}).get("name", "") if isinstance(item.get("method"), dict) else "",
+                        "start_date": sd,
+                        "end_date": ed,
+                        "status": item.get("status", {}).get("name", "") if isinstance(item.get("status"), dict) else "",
+                        "link": f"{BASE_URL}/public/buys/show/{trade_id}",
+                        "organizer": item.get("organizer", {}).get("name", "АО QARMET") if isinstance(item.get("organizer"), dict) else "АО QARMET",
+                        "category": normalize_category(category),
+                        "group": group,  # ✅ Группа из full_details (category.parent.name в API)
+                        "description": item.get("description", ""),
+                        "full_details": full_details,  # Новые подробные данные
+                        "documents": documents,  # РЕАЛЬНЫЕ документы для ЭТОЙ закупки
+                        "contacts": contacts,  # ✅ Контакты организатора из поля 'user'
+                        "raw_amount": extract_numeric_amount(item.get("amount", ""))
+                    }
+                    all_data.append(procurement)
+                    
+                    logger.info(f"✅ Закупка {trade_id} обработана, документов: {len(documents)}")
+                    
+                    # В быстром режиме задержка меньше (0.1s), иначе 0.5s для защиты API
+                    delay = 0.1 if fast_mode else 0.5
+                    time.sleep(delay)
+                    
+                except Exception as e:
+                    logger.error(f"❌ Ошибка обработки закупки: {e}")
+                    continue
+
+            page += 1
+            # В быстром режиме меньше ждём между страницами
+            page_delay = 0.1 if fast_mode else 0.5
+            time.sleep(page_delay)
+
+        except Exception as e:
+            logger.error(f"❌ Ошибка при запросе страницы {page}: {e}")
+            break
+    
+    logger.info(f"🎉 Всего закупок: {len(all_data)}")
+    
+    # ⚠️ НЕ сбрасываем parsing_status['is_parsing'] здесь!
+    # Это сделает finally блок в /refresh (избегаем race condition)
+    
+    return all_data
+
+def fetch_documents_for_procurement_authenticated(trade_id):
+    """Получаем реальные документы для конкретной закупки через правильный API эндпойнт"""
+    documents = []
+    
+    # ✅ ГЛАВНЫЙ ЭНДПОЙНТ - `/api/public/trade/buys/{ID}/files` возвращает файлы с прямыми URL
+    try:
+        auth_headers = get_auth_headers()
+        urls = [
+            f"{API_BASE_URL}/api/trade/buys/{trade_id}/files",
+            f"{API_BASE_URL}/api/public/trade/buys/{trade_id}/files",
+        ]
+        for files_url in urls:
+            logger.info(f"📄 Получаем файлы закупки {trade_id} из {files_url}...")
+            response = session.get(files_url, headers=auth_headers, timeout=15)
+            if response.status_code == 200:
+                data = response.json() if response.text else {}
+                files_list = []
+                if isinstance(data, dict):
+                    files_list = data.get('data') or data.get('files') or []
+                elif isinstance(data, list):
+                    files_list = data
+                if files_list:
+                    logger.info(f"✅ API вернул {len(files_list)} файлов")
+                    for file_data in files_list:
+                        try:
+                            doc = {
+                                'id': f"file_{file_data.get('id', '')}",
+                                'name': file_data.get('name', 'Документ без имени'),
+                                'url': file_data.get('url', ''),
+                                'download_url': file_data.get('url', ''),
+                                'type': get_file_type(file_data.get('name', '')),
+                                'icon': get_file_icon(file_data.get('name', '')),
+                                'size': file_data.get('size', ''),
+                                'mime': file_data.get('mime', ''),
+                                'source': 'api_files',
+                                'real_document': True
+                            }
+                            documents.append(doc)
+                            logger.info(f"✅ Добавлен документ: {doc['name']}")
+                        except Exception as e:
+                            logger.error(f"❌ Ошибка при обработке файла: {e}")
+                            continue
+                    break
+                else:
+                    logger.info("ℹ️ API вернул пустой список файлов")
+                    continue
+            elif response.status_code == 404:
+                logger.warning(f"⚠️ Файлы для {trade_id} не найдены (404)")
+                continue
+            else:
+                logger.error(f"❌ Ошибка при получении файлов {trade_id}: статус {response.status_code}")
+                continue
+                
+    except Exception as e:
+        logger.error(f"❌ Ошибка получения файлов через API: {e}")
+    
+    # Если файлы не найдены - пробуем парсинг публичной страницы
+    if len(documents) == 0:
+        logger.info(f"🔄 Файлов не найдено, пробуем парсинг публичной страницы...")
+        try:
+            public_docs = fetch_documents_from_public_page(trade_id)
+            documents.extend(public_docs)
+            if public_docs:
+                logger.info(f"✅ Публичная страница: найдено {len(public_docs)} документов")
+        except Exception as e:
+            logger.debug(f"Ошибка парсинга публичной страницы: {e}")
+    
+    # Итоговый лог
+    if len(documents) == 0:
+        logger.info(f"📭 Для закупки {trade_id} документов не найдено")
+    else:
+        logger.info(f"🎉 Всего найдено {len(documents)} документов для {trade_id}")
+    
+    return documents
+
+
+def parse_and_format_date(raw):
+    """Парсинг даты с поддержкой разных форматов. Возвращает строку 'DD.MM.YYYY' или 'DD.MM.YYYY HH:MM' либо None."""
+    if not raw:
+        return None
+    raw = str(raw).strip()
+
+    # Если уже похожа на DD.MM.YYYY или DD.MM.YYYY HH:MM
+    if re.match(r'^\d{1,2}\.\d{1,2}\.\d{4}(?:\s+\d{1,2}:\d{2})?$', raw):
+        # Нормализуем: 1. добавим ведущие нули
+        try:
+            parts = raw.split()
+            dparts = parts[0].split('.')
+            day = int(dparts[0]); month = int(dparts[1]); year = int(dparts[2])
+            if len(parts) > 1:
+                t = parts[1]
+                hh, mm = map(int, t.split(':')[:2])
+                dt = datetime(year, month, day, hh, mm)
+                return dt.strftime('%d.%m.%Y %H:%M')
+            dt = datetime(year, month, day)
+            return dt.strftime('%d.%m.%Y')
+        except Exception:
+            pass
+
+    # Список форматов для пробования (fmt, has_time)
+    formats_to_try = [
+        ("%Y-%m-%dT%H:%M:%S.%fZ", True),
+        ("%Y-%m-%dT%H:%M:%SZ", True),
+        ("%Y-%m-%dT%H:%M:%S", True),
+        ("%Y-%m-%d %H:%M:%S", True),
+        ("%Y-%m-%d %H:%M", True),
+        ("%Y-%m-%d", False),
+
+        ("%d.%m.%Y %H:%M:%S", True),
+        ("%d.%m.%Y %H:%M", True),
+        ("%d.%m.%Y", False),
+
+        ("%d/%m/%Y %H:%M:%S", True),
+        ("%d/%m/%Y %H:%M", True),
+        ("%d/%m/%Y", False),
+
+        ("%m/%d/%Y %H:%M:%S", True),
+        ("%m/%d/%Y %H:%M", True),
+        ("%m/%d/%Y", False),
+    ]
+
+    for fmt, has_time in formats_to_try:
+        try:
+            dt = datetime.strptime(raw, fmt)
+            return dt.strftime('%d.%m.%Y %H:%M') if has_time else dt.strftime('%d.%m.%Y')
+        except Exception:
+            continue
+
+    # Регексп-паттерны — извлекаем кусочки и парсим вручную
+    date_patterns = [
+        # ISO-like with time: 2025-12-10T13:59:22Z or 2025-12-10 13:59:22
+        r'(\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?)',
+        # DD.MM.YYYY HH:MM:SS или DD-MM-YYYY HH:MM
+        r'(\d{1,2}[.\-/]\d{1,2}[.\-/]\d{4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?)',
+        # "12 января 2025 13:59"
+        r'(\d{1,2}\s+[а-яА-ЯёЁ]+\s+\d{4}(?:\s+\d{1,2}:\d{2})?)'
+    ]
+
+    for pat in date_patterns:
+        m = re.search(pat, raw, re.IGNORECASE)
+        if m:
+            candidate = m.group(1).strip()
+            # рекурсивно попытаться преобразовать
+            parsed = parse_and_format_date(candidate) if candidate != raw else None
+            if parsed:
+                return parsed
+
+    # Попытка распарсить "12 января 2025" (русские месяцы)
+    m2 = re.search(r'(\d{1,2})\s+([а-яА-ЯёЁ\-]+)\s+(\d{4})(?:\s+(\d{1,2}:\d{2}))?', raw)
+    if m2:
+        day = int(m2.group(1))
+        month_name = m2.group(2).lower()
+        year = int(m2.group(3))
+        time_part = m2.group(4)
+        months = {
+            'января':1,'февраля':2,'марта':3,'апреля':4,'мая':5,'июня':6,
+            'июля':7,'августа':8,'сентября':9,'октября':10,'ноября':11,'декабря':12,
+            'янв':1,'фев':2,'мар':3,'апр':4,'май':5,'июн':6,'июл':7,'авг':8,'сен':9,'окт':10,'ноя':11,'дек':12
+        }
+        mval = months.get(month_name)
+        if mval:
+            try:
+                if time_part:
+                    hh, mm = map(int, time_part.split(':')[:2])
+                    dt = datetime(year, mval, day, hh, mm)
+                    return dt.strftime('%d.%m.%Y %H:%M')
+                dt = datetime(year, mval, day)
+                return dt.strftime('%d.%m.%Y')
+            except Exception:
+                pass
+
+    return None
+
+
+def fetch_procurement_full_details(trade_id):
+    """Получаем полную информацию о закупке как на сайте Кармета с авторизацией"""
+    try:
+        page_url = f"{BASE_URL}/public/buys/show/{trade_id}"
+        logger.info(f"🔍 Получаем полные детали закупки {trade_id}...")
+        
+        setup_authentication()
+        response = session.get(page_url, timeout=15)
+        
+        if response.status_code != 200:
+            logger.debug(f"Страница {trade_id} вернула статус {response.status_code}")
+            return {}
+        
+        soup = BeautifulSoup(response.text, 'html.parser')
+        details = {}
+        all_text = response.text
+
+        def extract_by_label(keywords):
+            for elem in soup.find_all(['label', 'div', 'span', 'p', 'td']):
+                txt = elem.get_text(" ", strip=True)
+                lower = txt.lower()
+                if any(kw in lower for kw in keywords):
+                    if ':' in txt:
+                        val = txt.split(':', 1)[1].strip()
+                    else:
+                        sib = elem.find_next_sibling()
+                        val = sib.get_text(" ", strip=True) if sib else ''
+                    if val:
+                        # ✅ Для группы/категории берём только первую строку (до 100 символов)
+                        val = val.split('\n')[0].strip()
+                        val = val[:100].strip()
+                        # Убираем служебные слова
+                        if any(stop in val.lower() for stop in ['объявление:', 'faq', 'внимание', 'уважаемые']):
+                            continue
+                        return val
+            return ''
+
+        # ➕ Хелперы для секций
+        def clean_info_text(text):
+            if not text:
+                return ''
+            cleaned = re.sub(r'\s+', ' ', text).strip()
+            # убираем повторяющиеся заголовки
+            cleaned = re.sub(r'(Объявление:.*?)(Объявление:)', r'\1', cleaned, flags=re.IGNORECASE)
+            return cleaned
+
+        def extract_section_after_heading(target_words, stop_words):
+            for heading in soup.find_all(['h2', 'h3', 'h4', 'h5', 'strong', 'b', 'div', 'p']):
+                htext = heading.get_text(strip=True).lower()
+                if any(w in htext for w in target_words):
+                    texts = []
+                    for sib in heading.find_all_next():
+                        if sib == heading:
+                            continue
+                        if sib.name in ['h2', 'h3', 'h4', 'h5', 'strong', 'b']:
+                            stop_text = sib.get_text(strip=True).lower()
+                            if any(sw in stop_text for sw in stop_words):
+                                break
+                        if sib.name in ['div', 'p', 'span', 'li']:
+                            candidate = sib.get_text(" ", strip=True)
+                            if candidate:
+                                texts.append(candidate)
+                        # ограничимся небольшим блоком
+                        if len(" ".join(texts)) > 1200:
+                            break
+                    return clean_info_text(" ".join(texts))
+            return ''
+
+        # ✅ 1. ВАЖНО: Сначала получаем данные через API (самые точные)
+        try:
+            auth_headers = get_auth_headers()
+            api_urls = [
+                f"{API_BASE_URL}/api/trade/buys/{trade_id}",
+                f"{API_BASE_URL}/api/public/trade/buys/{trade_id}",
+            ]
+            api_data = None
+            last_status = None
+            for api_url in api_urls:
+                api_response = session.get(api_url, headers=auth_headers, timeout=10)
+                last_status = api_response.status_code
+                if api_response.status_code == 200:
+                    raw = api_response.json()
+                    logger.info(f"📥 API ответ для {trade_id} с {api_url}: статус {api_response.status_code}")
+                    if isinstance(raw, dict) and 'data' in raw:
+                        api_data = raw['data']
+                    else:
+                        api_data = raw
+                    if isinstance(api_data, dict):
+                        logger.info("📦 Получены детали из API")
+                        break
+            if not isinstance(api_data, dict):
+                logger.info(f"⚠️ Не удалось получить dict из API, последний статус: {last_status}")
+            
+            if isinstance(api_data, dict):
+                
+                if isinstance(api_data, dict):
+                    # Извлекаем даты из API
+                    start_date_keys = ['started_at', 'start_date', 'date_start', 'starts_at', 'created_at']
+                    end_date_keys = ['closed_at', 'end_date', 'date_end', 'ends_at', 'expires_at']
+                    
+                    for key in start_date_keys:
+                        if api_data.get(key):
+                            parsed = parse_and_format_date(api_data.get(key))
+                            if parsed:
+                                details['start_date'] = parsed
+                                break
+                    
+                    for key in end_date_keys:
+                        if api_data.get(key):
+                            parsed = parse_and_format_date(api_data.get(key))
+                            if parsed:
+                                details['end_date'] = parsed
+                                break
+
+                    # Категория / группа / заказчик из API, если есть
+                    # ГРУППА — это parent категории (category.parent.name = "Работы и услуги")
+                    if api_data.get('category') and isinstance(api_data['category'], dict):
+                        cat_obj = api_data['category']
+                        # Группа = parent.name категории
+                        if cat_obj.get('parent') and isinstance(cat_obj['parent'], dict):
+                            details['group'] = cat_obj['parent'].get('name', '')
+                            logger.info(f"✅ Группа из API (category.parent.name): {details['group']}")
+                        # Категория = сама категория.name
+                        if cat_obj.get('name'):
+                            details['category'] = cat_obj['name']
+                            logger.info(f"✅ Категория из API (category.name): {details['category']}")
+                    
+                    # Альтернативный поиск группы, если нет в категории
+                    if not details.get('group'):
+                        for key in ['group', 'group_name', 'group_title', 'trade_unit_group']:
+                            if api_data.get(key):
+                                val = api_data.get(key)
+                                if isinstance(val, dict):
+                                    details['group'] = val.get('name') or val.get('title') or ''
+                                else:
+                                    details['group'] = str(val)
+                                if details['group']:
+                                    logger.info(f"✅ Группа из API ({key}): {details['group']}")
+                                    break
+                    customer_val = api_data.get('customer') or api_data.get('buyer') or api_data.get('client')
+                    if customer_val:
+                        details['customer'] = customer_val
+                    
+                    # ✅ Извлекаем контакты организатора закупки из поля 'user'
+                    logger.info(f"🔍 Проверяю контакты для {trade_id}: api_data.get('user') exists = {'user' in api_data}")
+                    if api_data.get('user') and isinstance(api_data['user'], dict):
+                        user_info = api_data['user']
+                        logger.info(f"👤 Найден user для {trade_id}: {user_info.get('full_name', '')}")
+                            full_name = user_info.get('full_name', '').strip()
+                            email = user_info.get('email', '').strip()
+                            phone = user_info.get('phone', '').strip()
+                        
+                            if full_name:
+                                contact_obj = {
+                                    'name': full_name,
+                                    'email': email or 'Не указан',
+                                    'phone': phone or 'Не указан',
+                                    'position': 'Специалист по закупкам'
+                                }
+                                details['contacts'] = [contact_obj]
+                                logger.info(f"✅ Контакты из API (user): {full_name}, {email}")
+                    
+                        # ✅ FALLBACK: Добавляем общие контакты АО Qarmet если user нет
+                        if not details.get('contacts'):
+                            details['contacts'] = [{
+                                'name': 'Отдел закупок АО Qarmet',
+                                'email': 'zakup@qarmet.kz',
+                                'phone': '+7 (701) 747-44-44',
+                                'position': 'Общая информация',
+                                'note': 'Для получения контактной информации обратитесь через систему QPartners'
+                            }]
+                            logger.info(f"ℹ️ Добавлены fallback контакты АО Qarmet для {trade_id}")
+                    else:
+                        logger.info(f"⚠️ user field не найден или не dict в api_data для {trade_id}")
+                    
+                    # Сохраняем все данные API для отладки
+                    details['api_raw_data'] = api_data
+                    
+        except Exception as api_e:
+            logger.info(f"❌ API для {trade_id} ошибка: {api_e}")
+        
+        # ✅ 2. ПАРСИНГ HTML-СТРАНИЦЫ
+        
+        # Заголовок
+        title_elem = soup.find('h1') or soup.find('h2') or soup.find('h3')
+        if title_elem:
+            details['title'] = title_elem.get_text(strip=True)
+        
+        # Номер закупки
+        number_pattern = r'Номер:\s*([^\s<>\n]+)'
+        number_match = re.search(number_pattern, all_text)
+        if number_match:
+            details['number'] = number_match.group(1).strip()
+        else:
+            for elem in soup.find_all(['span', 'div', 'p']):
+                text = elem.get_text(strip=True)
+                if '№' in text or 'номер' in text.lower():
+                    details['number'] = text.replace('№', '').strip()
+                    break
+        
+        # Организатор (всегда QARMET, но проверяем)
+        details['organizer'] = 'АО QARMET'
+        organizer_pattern = r'Организатор:\s*([^<\n]+)'
+        organizer_match = re.search(organizer_pattern, all_text)
+        if organizer_match:
+            org = organizer_match.group(1).strip()
+            if org and 'qarmet' not in org.lower():
+                details['organizer'] = org
+        
+        # Сумма
+        amount_pattern = r'Сумма:\s*([^<\n]+)'
+        amount_match = re.search(amount_pattern, all_text)
+        if amount_match:
+            details['amount'] = amount_match.group(1).strip()
+        
+        # Метод
+        method_pattern = r'Метод:\s*([^<\n]+)'
+        method_match = re.search(method_pattern, all_text)
+        if method_match:
+            details['method'] = method_match.group(1).strip()
+        
+        # Статус
+        status_pattern = r'Статус:\s*([^<\n]+)'
+        status_match = re.search(status_pattern, all_text)
+        if status_match:
+            details['status'] = status_match.group(1).strip()
+        
+        # ✅ 3. ОПИСАНИЕ (агрессивный поиск)
+        description_text = ''
+        
+        # Поиск по специфичным фразам
+        for text in soup.stripped_strings:
+            if any(phrase in text.lower() for phrase in ['наименование груза', 'наименование продукции', 'описание', 'description']):
+                description_text = text
+                break
+        
+        # Если не нашли, берем первые значимые текстовые блоки
+        if not description_text:
+            for elem in soup.find_all(['div', 'p']):
+                classes = elem.get('class', [])
+                if any(cls in ['description', 'desc', 'info', 'details'] for cls in classes):
+                    description_text = elem.get_text(strip=True, separator=' ')
+                    if len(description_text) > 50:
+                        break
+        
+        if description_text:
+            details['description'] = description_text[:2000]  # Ограничиваем длину
+        
+        # ✅ 4. ДОПОЛНИТЕЛЬНАЯ ИНФОРМАЦИЯ (как на фото)
+        additional_info = extract_section_after_heading(
+            target_words=['дополнительн', 'доп. информац'],
+            stop_words=['контакт', 'документ', 'файл', 'таблиц']
+        )
+
+        # Сначала ищем явный блок "Дополнительная информация" и берем следующий текст
+        if not additional_info:
+            for elem in soup.find_all(['h3', 'h4', 'div', 'p', 'span']):
+                text = elem.get_text(" ", strip=True)
+                lower = text.lower()
+                if 'дополнительн' in lower and 'информац' in lower:
+                    if ':' in text:
+                        val = text.split(':', 1)[1].strip()
+                    else:
+                        sib = elem.find_next_sibling()
+                        val = sib.get_text(" ", strip=True) if sib else ''
+                    if val:
+                        additional_info = clean_info_text(val)
+                        break
+
+        # Если не нашли, используем фолбэк по времени/локации
+        if not additional_info:
+            for elem in soup.find_all(['div', 'span', 'p']):
+                text = elem.get_text(strip=True)
+                if any(keyword in text.lower() for keyword in ['gmt', 'utc', 'казахстан', 'кыргызстан', 'время', 'часовой пояс']):
+                    if 20 < len(text) < 200:
+                        additional_info = clean_info_text(text)
+                        break
+
+        if additional_info:
+            details['additional_info'] = additional_info
+
+        # ✅ УЛУЧШЕННЫЙ ПАРСИНГ ЗАКАЗЧИКА
+        # Ищем блок "Заказчик:" на странице
+        customer_name = ''
+        for elem in soup.find_all(['div', 'p', 'span', 'td', 'th']):
+            text = elem.get_text(strip=True)
+            if 'заказчик' in text.lower() and ':' in text:
+                # Нашли "Заказчик: NAME"
+                customer_name = text.split(':', 1)[1].strip()
+                break
+            elif 'заказчик' in text.lower():
+                # Может быть в соседнем элементе
+                next_elem = elem.find_next_sibling()
+                if next_elem:
+                    candidate = next_elem.get_text(strip=True)
+                    if len(candidate) > 3 and candidate != 'Заказчик':
+                        customer_name = candidate
+                        break
+        
+        if customer_name and customer_name != 'АО QARMET':
+            details['customer'] = customer_name
+            logger.info(f"✅ Найден заказчик: {customer_name}")
+
+        # ✅ УЛУЧШЕННЫЙ ПАРСИНГ ДОПОЛНИТЕЛЬНОЙ ИНФОРМАЦИИ (СТРОГО)
+        # Блок "Дополнительная информация" идёт ПЕРЕД "Контакты для связи"
+        additional_info = ''
+        
+        for heading in soup.find_all(['h3', 'h4', 'h5', 'strong', 'b']):
+            heading_text = heading.get_text(strip=True).lower()
+            
+            # Ищем заголовок "Дополнительная информация"
+            if 'дополнительн' in heading_text and 'информац' in heading_text:
+                logger.info(f"🔍 Нашли заголовок 'Дополнительная информация'")
+                
+                # Вариант 1: Берём следующий элемент-сиблинг
+                next_elem = heading.find_next_sibling(['div', 'p', 'span'])
+                if next_elem:
+                    candidate = next_elem.get_text(strip=True)
+                    # ВАЖНО: Останавливаемся ПЕРЕД блоком "Контакты для связи"
+                    if 'контакты для связи' not in candidate.lower() and len(candidate) > 20:
+                        additional_info = candidate
+                        logger.info(f"✅ Доп. информация из следующего элемента: {additional_info[:50]}...")
+                        break
+                
+                # Вариант 2: Берём из родительского элемента, но обрезаем на "Контакты"
+                if not additional_info:
+                    parent = heading.parent
+                    if parent:
+                        full_text = parent.get_text(separator='\n', strip=True)
+                        # Убираем сам заголовок
+                        full_text = full_text.replace(heading.get_text(strip=True), '').strip()
+                        
+                        # Обрезаем на "Контакты для связи" если есть
+                        if 'контакты для связи' in full_text.lower():
+                            additional_info = full_text.split('Контакты для связи')[0].strip()
+                            # Убираем также вариант "Контакты для связи" в конце
+                            additional_info = re.sub(r'контакты\s+для\s+связи.*', '', additional_info, flags=re.IGNORECASE).strip()
+                        else:
+                            additional_info = full_text
+                        
+                        if len(additional_info) > 20:
+                            logger.info(f"✅ Доп. информация из родителя: {additional_info[:50]}...")
+                            break
+        
+        if additional_info:
+            details['additional_info'] = additional_info
+        else:
+            logger.warning("⚠️ Дополнительная информация не найдена")
+
+        # ✅ КОНТАКТЫ УЖЕ ПОЛУЧЕНЫ ИЗ API на строке 1177
+        # (fetch_contacts_for_procurement_authenticated НЕ нужна, т.к. контакты уже есть в details)
+        # Функция fetch_contacts_for_procurement_authenticated используется только для явных запросов
+
+        # ✅ 5. ГРУППА / КАТЕГОРИЯ / ЗАКАЗЧИК ИЗ HTML
+        html_group = extract_by_label(['группа'])
+        if html_group:
+            details.setdefault('group', html_group)
+        html_category = extract_by_label(['категор'])
+        if html_category:
+            details.setdefault('category', html_category)
+        html_customer = extract_by_label(['заказчик'])
+        if html_customer:
+            details.setdefault('customer', html_customer)
+        
+        # ✅ 6. ССЫЛКИ (системные)
+        links = []
+        for a in soup.find_all('a', href=True):
+            href = a['href']
+            text = a.get_text(strip=True)
+            if href and text:
+                if any(x in text.lower() for x in ['приглашен', 'заявк', 'заявлен', 'реестр', 'поддержк', 'support']):
+                    full_url = href if href.startswith('http') else urljoin(BASE_URL, href)
+                    links.append(f"{text}: {full_url}")
+        
+        if links:
+            details['related_links'] = '\n'.join(links[:5])
+        
+        # ✅ 7. ФАЙЛЫ/ТАБЛИЦЫ
+        # Используем существующую функцию для документов
+        documents = fetch_documents_for_procurement_authenticated(trade_id)
+        if documents:
+            # Формируем текстовое представление файлов
+            file_list = []
+            for doc in documents[:5]:  # Ограничиваем количество
+                file_list.append(f"{doc.get('name', 'Документ')} ({doc.get('type', 'Файл')})")
+            
+            if file_list:
+                details['tables_info'] = "Доступные файлы:\n" + "\n".join(file_list)
+            else:
+                details['tables_info'] = "Файлы отсутствуют"
+        else:
+            details['tables_info'] = "Файлы отсутствуют"
+        
+        # ✅ 8. ЛОТЫ (используем существующую функцию) - ВАЖНО: НЕ УДАЛЯТЬ!
+        try:
+            lots = fetch_procurement_lots(trade_id)
+            if lots:
+                details['lots'] = lots
+        except Exception as lots_e:
+            logger.debug(f"Ошибка получения лотов: {lots_e}")
+        
+        # ✅ 9. Если даты не найдены, ищем в тексте
+        if not details.get('start_date') or not details.get('end_date'):
+            date_patterns = [
+                r'Дата начала приема заявок\s*([\d\.:\s]+)',
+                r'Дата окончания приема заявок\s*([\d\.:\s]+)',
+                r'Начало:\s*([\d\.:\s]+)',
+                r'Окончание:\s*([\d\.:\s]+)',
+                r'(\d{2}\.\d{2}\.\d{4}\s+\d{2}:\d{2}(?::\d{2})?)'
+            ]
+            
+            found_dates = []
+            for pattern in date_patterns:
+                matches = re.findall(pattern, all_text)
+                for match in matches:
+                    if isinstance(match, tuple):
+                        match = match[0]
+                    if match and len(match.strip()) > 8:
+                        parsed = parse_and_format_date(match.strip())
+                        if parsed:
+                            found_dates.append(parsed)
+            
+            if len(found_dates) >= 2:
+                sorted_dates = sorted(found_dates)
+                if not details.get('start_date'):
+                    details['start_date'] = sorted_dates[0]
+                if not details.get('end_date'):
+                    details['end_date'] = sorted_dates[-1]
+            elif len(found_dates) == 1:
+                if not details.get('start_date'):
+                    details['start_date'] = found_dates[0]
+        
+        logger.info(f"✅ Получены полные детали для {trade_id}:")
+        logger.info(f"   - Title: {details.get('title', '')[:60]}...")
+        logger.info(f"   - Group: {details.get('group', 'Не указана')}")
+        logger.info(f"   - Category: {details.get('category', 'Не указана')}")
+        logger.info(f"   - Contacts: {details.get('contacts', {})}")
+        return details
+        
+    except Exception as e:
+        logger.error(f"❌ Ошибка при получении полных деталей закупки {trade_id}: {e}", exc_info=True)
+        return {}
+
+
+def fetch_documents_from_public_page(trade_id):
+    """Парсим публичную HTML-страницу закупки и ищем прямые ссылки на файлы"""
+    documents = []
+    try:
+        page_url = f"{BASE_URL}/public/buys/show/{trade_id}"
+        logger.info(f"🌐 Парсим публичную страницу: {page_url}")
+        response = session.get(page_url, timeout=15)
+
+        if response.status_code != 200:
+            logger.debug(f"Публичная страница {trade_id} вернула статус {response.status_code}")
+            return []
+
+        soup = BeautifulSoup(response.text, 'html.parser')
+
+        # 1) Ссылки <a href>
+        for a in soup.find_all('a', href=True):
+            href = a['href'].strip()
+            if not href:
+                continue
+
+            # Ищем расширения файлов или пути к файлам
+            if re.search(r'\.(pdf|docx?|xlsx?|xls|zip|rar|jpg|jpeg|png)(?:\?|$)', href, flags=re.I) or '/files/' in href or '/uploads/' in href:
+                full_url = href if href.startswith('http') else urljoin(BASE_URL, href)
+                name = a.get_text(strip=True) or os.path.basename(unquote(full_url.split('?')[0]))
+                document = {
+                    'id': f"public_{hash(full_url) & 0xFFFFFFFF}",
+                    'name': name,
+                    'url': full_url,
+                    'download_url': full_url,
+                    'type': get_file_type(name),
+                    'icon': get_file_icon(name),
+                    'size': '',
+                    'source': 'public_page',
+                    'real_document': True
+                }
+                documents.append(document)
+
+        # 2) Теги <img src> — могут быть полезны для изображений
+        for img in soup.find_all('img', src=True):
+            src = img['src'].strip()
+            if not src:
+                continue
+            if re.search(r'\.(jpg|jpeg|png)(?:\?|$)', src, flags=re.I):
+                full_url = src if src.startswith('http') else urljoin(BASE_URL, src)
+                name = img.get('alt', '') or os.path.basename(unquote(full_url.split('?')[0]))
+                document = {
+                    'id': f"public_{hash(full_url) & 0xFFFFFFFF}",
+                    'name': name or full_url.split('/')[-1],
+                    'url': full_url,
+                    'download_url': full_url,
+                    'type': get_file_type(name),
+                    'icon': get_file_icon(name),
+                    'size': '',
+                    'source': 'public_page',
+                    'real_document': True
+                }
+                documents.append(document)
+
+        # 3) Атрибуты data-* и скрипты — искать простые ключи с URL
+        for tag in soup.find_all(attrs=True):
+            for attr in ('data-file', 'data-href', 'data-url', 'data-src'):
+                if attr in tag.attrs:
+                    val = tag.attrs.get(attr)
+                    if not val:
+                        continue
+                    if isinstance(val, (list, tuple)):
+                        val = val[0]
+                    if re.search(r'\.(pdf|docx?|xlsx?|xls|zip|rar|jpg|jpeg|png)(?:\?|$)', str(val), flags=re.I) or '/files/' in str(val):
+                        full_url = val if str(val).startswith('http') else urljoin(BASE_URL, str(val))
+                        name = os.path.basename(unquote(full_url.split('?')[0]))
+                        document = {
+                            'id': f"public_{hash(full_url) & 0xFFFFFFFF}",
+                            'name': name,
+                            'url': full_url,
+                            'download_url': full_url,
+                            'type': get_file_type(name),
+                            'icon': get_file_icon(name),
+                            'size': '',
+                            'source': 'public_page',
+                            'real_document': True
+                        }
+                        documents.append(document)
+
+        # Убираем дубли по download_url
+        unique = {}
+        for d in documents:
+            key = d.get('download_url')
+            if key and key not in unique:
+                unique[key] = d
+
+        result = list(unique.values())
+        logger.info(f"🔎 Публичная страница {trade_id}: найдено уникальных файлов {len(result)}")
+        return result
+
+    except Exception as e:
+        logger.debug(f"Ошибка при парсинге публичной страницы {trade_id}: {e}")
+        return []
+
+
+def download_document_content(download_url, doc_name):
+    """Скачиваем содержимое документа с авторизацией"""
+    try:
+        logger.info(f"📥 Скачиваем: {doc_name}")
+        
+        response = session.get(download_url, timeout=30, stream=True)
+        
+        if response.status_code == 200:
+            content = response.content
+            logger.info(f"✅ Успешно скачан: {doc_name} ({len(content)} bytes)")
+            return content
+        else:
+            logger.error(f"❌ Ошибка скачивания {doc_name}: {response.status_code}")
+            return None
+            
+    except Exception as e:
+        logger.error(f"❌ Ошибка при скачивании {doc_name}: {e}")
+        return None
+
+def get_file_type(filename):
+    """Определяем тип файла"""
+    if not filename:
+        return 'file'
+    
+    ext = filename.split('.')[-1].lower() if '.' in filename else ''
+    type_map = {
+        'pdf': 'PDF', 'doc': 'Word', 'docx': 'Word',
+        'xls': 'Excel', 'xlsx': 'Excel', 'zip': 'Archive',
+        'rar': 'Archive', 'jpg': 'Image', 'jpeg': 'Image',
+        'png': 'Image'
+    }
+    return type_map.get(ext, 'File')
+
+def get_file_icon(filename):
+    """Определяем иконку файла"""
+    if not filename:
+        return 'file'
+    
+    ext = filename.split('.')[-1].lower() if '.' in filename else ''
+    icon_map = {
+        'pdf': 'file-pdf', 'doc': 'file-word', 'docx': 'file-word',
+        'xls': 'file-excel', 'xlsx': 'file-excel', 'zip': 'file-archive',
+        'rar': 'file-archive', 'jpg': 'file-image', 'jpeg': 'file-image',
+        'png': 'file-image'
+    }
+    return icon_map.get(ext, 'file')
+
+def parse_date(date_string):
+    if not date_string:
+        return ""
+    try:
+        if 'T' in date_string:
+            return date_string.split('T')[0]
+        elif ' ' in date_string:
+            return date_string.split(' ')[0]
+        else:
+            return date_string
+    except:
+        return date_string
+
+def extract_numeric_amount(amount_str):
+    if not amount_str:
+        return 0.0
+    try:
+        clean_str = re.sub(r'[^\d,.]', '', str(amount_str))
+        if not clean_str:
+            return 0.0
+        if ',' in clean_str and '.' in clean_str:
+            if clean_str.rfind(',') > clean_str.rfind('.'):
+                clean_str = clean_str.replace('.', '').replace(',', '.')
+            else:
+                clean_str = clean_str.replace(',', '')
+        elif ',' in clean_str:
+            clean_str = clean_str.replace(',', '.')
+        return float(clean_str)
+    except:
+        return 0.0
+
+def safe_filename(filename):
+    if not filename:
+        return "document"
+    filename = re.sub(r'[<>:"/\\|?*]', '_', filename)
+    if len(filename) > 150:
+        name, ext = os.path.splitext(filename)
+        filename = name[:150-len(ext)] + ext
+    return filename
+
+
+# ===== ЛОТЫ =====
+def fetch_procurement_lots(trade_id):
+    """Получаем таблицу лотов для закупки: сначала API (/lots), затем HTML-фолбэк."""
+    try:
+        setup_authentication()
+    except Exception:
+        logger.debug('setup_authentication skipped for lots')
+    lots = []
+
+    # 1) Пробуем прямой эндпоинт лотов: сначала приватный, затем публичный
+    try:
+        auth_headers = get_auth_headers()
+        for api_url in [
+            f"{API_BASE_URL}/api/trade/buys/{trade_id}/lots",
+            f"{API_BASE_URL}/api/public/trade/buys/{trade_id}/lots",
+        ]:
+            resp = session.get(api_url, headers=auth_headers, timeout=15)
+            if resp.status_code != 200:
+                continue
+            data = resp.json() if resp.text else {}
+            raw_lots = []
+            if isinstance(data, dict):
+                raw_lots = data.get('data') or data.get('lots') or []
+            for lot in raw_lots:
+                quantity = extract_numeric_amount(lot.get('count'))
+                price = extract_numeric_amount(lot.get('price'))
+                amount = extract_numeric_amount(lot.get('amount'))
+                if amount == 0 and quantity and price:
+                    amount = round(quantity * price, 2)
+
+                unit_info = lot.get('unit') or {}
+                item_info = lot.get('item') or {}
+
+                lots.append({
+                    'id': str(lot.get('id') or lot.get('number') or ''),
+                    'ozu_code': item_info.get('code') or lot.get('code') or '',
+                    'tnved_code': lot.get('tnved_code') or '',
+                    'name': lot.get('name') or item_info.get('name') or '',
+                    'characteristic': lot.get('description') or '',
+                    'unit': unit_info.get('name') or unit_info.get('code') or '',
+                    'quantity': quantity,
+                    'price': price,
+                    'amount': amount,
+                })
+            if lots:
+                return lots
+    except Exception as e:
+        logger.debug(f"Ошибка при получении лотов через API /lots: {e}")
+
+    # 2) Пробуем общий объект закупки (иногда там вложены лоты): сначала приватный, затем публичный
+    try:
+        auth_headers = get_auth_headers()
+        for api_url in [
+            f"{API_BASE_URL}/api/trade/buys/{trade_id}",
+            f"{API_BASE_URL}/api/public/trade/buys/{trade_id}",
+        ]:
+            resp = session.get(api_url, headers=auth_headers, timeout=15)
+            if resp.status_code != 200:
+                continue
+            data = resp.json() if resp.text else {}
+            raw_lots = data.get('lots') or data.get('tradeLots') or data.get('trade_lots') or data.get('items') or []
+            for lot in raw_lots:
+                quantity = extract_numeric_amount(lot.get('quantity') or lot.get('qty') or lot.get('count'))
+                price = extract_numeric_amount(lot.get('price') or lot.get('unit_price') or lot.get('unitPrice'))
+                amount = extract_numeric_amount(lot.get('amount') or lot.get('sum') or lot.get('total'))
+                if amount == 0 and quantity and price:
+                    amount = round(quantity * price, 2)
+
+                lots.append({
+                    'id': str(lot.get('id') or lot.get('lot_id') or lot.get('lotId') or ''),
+                    'ozu_code': lot.get('ozu_code') or lot.get('ozm_code') or '',
+                    'tnved_code': lot.get('tnved_code') or lot.get('tn_ved_code') or '',
+                    'name': lot.get('name') or lot.get('title') or '',
+                    'characteristic': lot.get('characteristic') or lot.get('description') or '',
+                    'unit': lot.get('unit') or lot.get('unit_name') or lot.get('measure') or '',
+                    'quantity': quantity,
+                    'price': price,
+                    'amount': amount,
+                })
+            if lots:
+                return lots
+    except Exception as e:
+        logger.debug(f"Ошибка при получении лотов через API: {e}")
+
+    # 3) Фолбэк: парсим HTML таблицу лотов
+    try:
+        page_url = f"{BASE_URL}/public/buys/show/{trade_id}"
+        response = session.get(page_url, timeout=15)
+        if response.status_code != 200:
+            return lots
+        soup = BeautifulSoup(response.text, 'html.parser')
+
+        table = None
+        for t in soup.find_all('table'):
+            headers = [th.get_text(strip=True).lower() for th in t.find_all('th')]
+            if headers and any('лот' in h for h in headers):
+                table = t
+                break
+            if headers and any('код' in h and 'оз' in h for h in headers):
+                table = t
+                break
+        if not table:
+            return lots
+
+        for row in table.find_all('tr')[1:]:
+            cells = [td.get_text(strip=True) for td in row.find_all('td')]
+            if len(cells) < 6:
+                continue
+            lots.append({
+                'id': cells[0] if len(cells) > 0 else '',
+                'ozu_code': cells[1] if len(cells) > 1 else '',
+                'tnved_code': cells[2] if len(cells) > 2 else '',
+                'name': cells[3] if len(cells) > 3 else '',
+                'characteristic': cells[4] if len(cells) > 4 else '',
+                'unit': cells[5] if len(cells) > 5 else '',
+                'quantity': extract_numeric_amount(cells[6]) if len(cells) > 6 else 0.0,
+                'price': extract_numeric_amount(cells[7]) if len(cells) > 7 else 0.0,
+                'amount': extract_numeric_amount(cells[8]) if len(cells) > 8 else 0.0,
+            })
+    except Exception as e:
+        logger.debug(f"Ошибка парсинга лотов из HTML {trade_id}: {e}")
+
+    return lots
+
+# ========== РОУТЫ ==========
+@app.route('/')
+def index():
+    return render_template('index.html')
+
+@app.route('/debug/refresh')
+def debug_refresh():
+    """Страница диагностики обновления данных."""
+    with open('debug_refresh.html', 'r', encoding='utf-8') as f:
+        return f.read()
+
+@app.route('/api/procurements')
+def get_procurements():
+    data = load_cache()
+    return jsonify({
+        "success": True,
+        "count": len(data),
+        "procurements": data
+    })
+
+@app.route('/api/categories')
+def get_categories():
+    """Возвращает список всех категорий из кэша закупок"""
+    # Получаем уникальные категории из закупок в кэше
+    all_procurements = load_cache()
+    categories_set = set()
+    category_counts = {}
+    
+    for proc in all_procurements:
+        cat = proc.get('category', 'Прочее')
+        categories_set.add(cat)
+        category_counts[cat] = category_counts.get(cat, 0) + 1
+    
+    # Формируем список с иконками
+    category_icons = {
+        'Ремонт и обслуживание': '🔧',
+        'Сварочные материалы': '⚡',
+        'Запчасти и расходные материалы': '⚙️',
+        'Видеонаблюдение': '📹',
+        'Видеонаблюдение': '📹',
+        'Монтаж и пусконаладка': '🔨',
+        'Оборудование': '🏭',
+        'Услуги персонала': '👥',
+        'Транспортные услуги': '🚚',
+        'Аренда оборудования': '🏗️',
+        'Электрооборудование': '⚡',
+        'Проектные работы': '📐',
+        'Трубопроводы и фитинги': '🔩',
+        'Техническое обслуживание': '🛠️',
+        'Технический аудит': '📋',
+        'Строительные материалы': '🧱',
+        'Прочее': '📦',
+    }
+    
+    categories = []
+    for cat in sorted(categories_set):
+        categories.append({
+            'id': len(categories) + 1,
+            'name': cat,
+            'count': category_counts.get(cat, 0),
+            'icon': category_icons.get(cat, '📦')
+        })
+    
+    return jsonify({
+        "success": True,
+        "count": len(categories),
+        "categories": categories
+    })
+
+@app.route('/api/groups')
+def get_groups():
+    """Возвращает список всех групп товаров"""
+    groups = fetch_groups_from_api()
+    return jsonify({
+        "success": True,
+        "count": len(groups),
+        "groups": groups
+    })
+
+
+@app.route('/admin/categories')
+def admin_categories_page():
+    """Admin page to view/edit inferred_category_map.json"""
+    try:
+        with open('inferred_category_map.json', 'r', encoding='utf-8') as f:
+            data = f.read()
+    except Exception:
+        data = '{}'
+    return render_template('admin_categories.html', json_data=data)
+
+
+@app.route('/api/admin/categories', methods=['POST'])
+def save_admin_categories():
+    """Save edited category map (expects JSON in request body as 'map')"""
+    try:
+        new_map = request.form.get('map') or request.get_data(as_text=True)
+        if not new_map:
+            return jsonify({'success': False, 'error': 'Empty payload'}), 400
+
+        # parse JSON
+        parsed = json.loads(new_map)
+
+        # Validation: top-level must be an object/dict
+        if not isinstance(parsed, dict):
+            return jsonify({'success': False, 'error': 'Top-level JSON must be an object/dict'}), 400
+
+        # Validate values: allow either string or object containing a name
+        for k, v in parsed.items():
+            if not isinstance(k, str):
+                return jsonify({'success': False, 'error': f'Invalid key type: {k}. Keys must be strings.'}), 400
+            if not (isinstance(v, str) or isinstance(v, dict)):
+                return jsonify({'success': False, 'error': f'Invalid value for key {k}. Must be string or object.'}), 400
+
+        # Create backups directory
+        backups_dir = 'backups'
+        os.makedirs(backups_dir, exist_ok=True)
+
+        # Backup existing inferred map if present
+        try:
+            if os.path.exists('inferred_category_map.json'):
+                ts = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
+                bak_name = os.path.join(backups_dir, f'inferred_category_map.json.{ts}.bak')
+                shutil.copyfile('inferred_category_map.json', bak_name)
+        except Exception as e:
+            logger.warning(f"Не удалось создать бэкап мапы: {e}")
+
+        # Persist new map
+        with open('inferred_category_map.json', 'w', encoding='utf-8') as f:
+            json.dump(parsed, f, ensure_ascii=False, indent=2)
+
+        # Apply map to cache (normalize and update categories where possible)
+        changed = 0
+        try:
+            if os.path.exists(DATA_FILE):
+                # backup cache first
+                ts2 = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
+                cache_bak = os.path.join(backups_dir, f"{DATA_FILE}.{ts2}.bak")
+                shutil.copyfile(DATA_FILE, cache_bak)
+
+                cache = load_cache()
+                for item in cache:
+                    orig = item.get('category') or ''
+                    new_cat = orig or 'Прочее'
+
+                    # attempt to find category id hints in the item
+                    cat_id = None
+                    fd = item.get('full_details') if isinstance(item.get('full_details'), dict) else {}
+                    if isinstance(fd, dict):
+                        if 'ref_submissions_categories_id' in fd:
+                            cat_id = fd.get('ref_submissions_categories_id')
+                        elif 'category_id' in fd:
+                            cat_id = fd.get('category_id')
+                    # top-level keys
+                    if cat_id is None:
+                        cat_id = item.get('ref_submissions_categories_id') or item.get('category_id') or item.get('categoryId')
+
+                    # if we have an id and it's in parsed map, use it
+                    if cat_id is not None:
+                        key = str(cat_id)
+                        if key in parsed:
+                            val = parsed[key]
+                            if isinstance(val, dict):
+                                nm = val.get('final_name') or val.get('suggested_name') or next(iter(val.values()), None)
+                            else:
+                                nm = val
+                            if nm:
+                                new_cat = normalize_category(nm)
+                    else:
+                        # normalize whatever category string exists
+                        new_cat = normalize_category(new_cat)
+
+                    if new_cat != orig:
+                        item['category'] = new_cat
+                        changed += 1
+
+                if changed > 0:
+                    save_cache(cache)
+        except Exception as e:
+            logger.error(f"Ошибка применения мапы к кэшу: {e}")
+
+        return jsonify({'success': True, 'message': 'Map saved', 'count': len(parsed), 'changed_in_cache': changed})
+    except json.JSONDecodeError as e:
+        return jsonify({'success': False, 'error': f'JSON parse error: {e.msg}'}), 400
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+
+@app.route('/api/parsing-status')
+def get_parsing_status():
+    """Возвращает статус текущего парсинга"""
+    return jsonify({
+        "success": True,
+        "is_parsing": parsing_status['is_parsing'],
+        "progress": parsing_status['progress'],
+        "total": parsing_status['total'],
+        "current": parsing_status['current'],
+        "message": parsing_status['message'],
+        "estimated_time": parsing_status['estimated_time']
+    })
+
+@app.route('/cache/meta')
+def cache_meta():
+    """Возвращает информацию о состоянии кэша."""
+    import os
+    cache_file = 'procurements_cache.json'
+    
+    if os.path.exists(cache_file):
+        stat = os.stat(cache_file)
+        cached_data = load_cache()
+        return jsonify({
+            "success": True,
+            "cache_exists": True,
+            "file_size": stat.st_size,
+            "modified": stat.st_mtime,
+            "record_count": len(cached_data),
+            "last_modified_human": str(stat.st_mtime)
+        })
+    else:
+        return jsonify({
+            "success": True,
+            "cache_exists": False,
+            "record_count": 0
+        })
+
+@app.route('/refresh')
+def refresh():
+    try:
+        fast_mode = request.args.get('fast', 'false').lower() == 'true'
+        max_pages = request.args.get('pages', None)
+        try:
+            max_pages = int(max_pages) if max_pages else None
+        except Exception:
+            max_pages = None
+
+        logger.info("🟢 >>> REFRESH ЗАПРОС ПОЛУЧЕН <<<")
+        logger.info(f"🔄 Запрос на обновление данных (fast_mode={fast_mode}, max_pages={max_pages})")
+
+        if parsing_status.get('is_parsing'):
+            return jsonify({
+                "success": False,
+                "message": "⚠️ Парсинг уже запущен",
+                "is_parsing": True
+            }), 429
+
+        def _background_refresh(fast_mode, max_pages):
+            import threading  # локальный импорт, чтобы не тянуть модуль глобально
+            global parsing_status
+            try:
+                parsing_status['is_parsing'] = True
+                parsing_status['progress'] = 0
+                parsing_status['message'] = 'Парсинг запущен...'
+                parsing_status['start_time'] = time.time()
+                logger.info(f"🚀 Старт фонового парсинга (fast_mode={fast_mode}, max_pages={max_pages})")
+
+                data = fetch_procurements_from_api(fast_mode=fast_mode, max_pages=max_pages)
+                if data:
+                    save_cache(data)
+                    parsing_status['message'] = f'✅ Парсинг завершён, получено {len(data)} записей'
+                else:
+                    parsing_status['message'] = '⚠️ Парсинг вернул пустой результат'
+                parsing_status['progress'] = 100
+            except Exception as e:
+                logger.error(f"❌ КРИТИЧЕСКАЯ ОШИБКА в фоновом парсинге: {e}", exc_info=True)
+                parsing_status['message'] = f'❌ Критическая ошибка: {str(e)[:80]}'
+            finally:
+                parsing_status['is_parsing'] = False
+                logger.info(f"🟢 ПАРСИНГ ЗАВЕРШЕН: {parsing_status.get('message')}")
+
+        import threading
+        t = threading.Thread(target=_background_refresh, args=(fast_mode, max_pages), daemon=True)
+        t.start()
+        logger.info("✅ Фоновый поток запущен")
+
+        return jsonify({
+            "success": True,
+            "message": "✅ Парсинг запущен в фоне",
+            "is_parsing": True
+        })
+    except Exception as e:
+        logger.error(f"❌ ОШИБКА в refresh(): {type(e).__name__}: {e}", exc_info=True)
+        return jsonify({
+            "success": False,
+            "error": str(e),
+            "is_parsing": False
+        }), 500
+
+@app.route('/api/procurement/<trade_id>/documents')
+def get_procurement_documents(trade_id):
+    """Получаем документы для конкретной закупки"""
+    try:
+        documents = fetch_documents_for_procurement_authenticated(trade_id)
+        
+        return jsonify({
+            "success": True,
+            "documents": documents,
+            "count": len(documents),
+            "trade_id": trade_id
+        })
+            
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)})
+
+@app.route('/debug/contacts/<trade_id>')
+def debug_contacts(trade_id):
+    """Отладка парсинга контактов для закупки (вынесено на верхний уровень)."""
+    try:
+        setup_authentication()
+        page_url = f"{BASE_URL}/public/buys/show/{trade_id}"
+        logger.info(f"🔍 Получаем страницу: {page_url}")
+
+        response = session.get(page_url, timeout=15)
+        if response.status_code != 200:
+            return jsonify({"error": f"Статус {response.status_code}"}), response.status_code
+
+        soup = BeautifulSoup(response.text, 'html.parser')
+
+        # Ищем блок "Контакты для связи"
+        contacts_blocks = []
+        for tag in soup.find_all(['h3', 'h4', 'h5', 'strong', 'b', 'div']):
+            tag_text = tag.get_text(strip=True)
+            if 'контакты для связи' in tag_text.lower():
+                container = tag.parent
+                contacts_blocks.append({
+                    'tag': tag.name,
+                    'text': tag_text,
+                    'container_text': container.get_text(separator='\n', strip=True) if container else ''
+                })
+
+        # Пробуем парсить контакты
+        contacts = parse_contacts_from_soup(soup)
+
+        # Ищем все email на странице
+        all_text = soup.get_text(separator='\n', strip=True)
+        all_emails = re.findall(r'[\w\.-]+@[\w\.-]+\.\w+', all_text)
+
+        # Ищем все телефоны
+        all_phones = re.findall(r'\+?7[\s\-]?\(?\d{3}\)?[\s\-]?\d{2,3}[\s\-]?\d{2}[\s\-]?\d{2}', all_text)
+
+        # Ищем текст заглавными буквами (потенциальные имена)
+        all_names = re.findall(r'\n([А-ЯЁ]{2,}[А-ЯЁ\s]{5,})(?=\n|$)', all_text)
+
+        return jsonify({
+            "trade_id": trade_id,
+            "parsed_contacts": contacts,
+            "contacts_blocks_found": len(contacts_blocks),
+            "contacts_blocks": contacts_blocks[:3],
+            "all_emails": all_emails,
+            "all_phones": all_phones,
+            "all_names": [n.strip() for n in all_names if len(n.split()) >= 2][:10],
+            "html_preview": all_text[:1000]
+        })
+    except Exception as e:
+        logger.error(f"❌ Ошибка отладки контактов {trade_id}: {e}", exc_info=True)
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route('/api/procurement/<trade_id>/contacts-playwright')
+def get_contacts_playwright(trade_id):
+    """Получить контакты используя Playwright для полного JS-рендеринга."""
+    try:
+        if not PLAYWRIGHT_AVAILABLE:
+            return jsonify({"status": "disabled", "reason": "Playwright не установлен"})
+        logger.info(f"🎬 Запрос контактов с Playwright для {trade_id}...")
+        
+        # Запускаем Playwright в отдельном потоке
+        import threading
+        result = {'contacts': None}
+        
+        def run_playwright():
+            try:
+                result['contacts'] = asyncio.run(get_contacts_with_playwright(trade_id))
+            except Exception as e:
+                result['error'] = str(e)
+        
+        thread = threading.Thread(target=run_playwright, daemon=False)
+        thread.start()
+        thread.join(timeout=60)  # Ждём максимум 60 сек
+        
+        if thread.is_alive():
+            return jsonify({"error": "Timeout: Playwright тихое слишком долго", "status": "timeout"}), 408
+        
+        if 'error' in result:
+            return jsonify({"error": result['error'], "status": "error"}), 500
+        
+        return jsonify({
+            "trade_id": trade_id,
+            "contacts": result['contacts'],
+            "method": "playwright",
+            "status": "success"
+        })
+    except Exception as e:
+        logger.error(f"❌ Ошибка Playwright контактов {trade_id}: {e}", exc_info=True)
+        return jsonify({"error": str(e), "status": "error"}), 500
+
+@app.route('/debug/procurement_html/<trade_id>')
+def debug_procurement_html(trade_id):
+    """Возвращает сырую HTML-страницу закупки (для отладки)"""
+    try:
+        setup_authentication()
+    except Exception:
+        pass
+    page_url = f"{BASE_URL}/public/buys/show/{trade_id}"
+    resp = session.get(page_url, timeout=15)
+    return resp.text, 200, {'Content-Type': 'text/html; charset=utf-8'}
+
+
+
+
+@app.route('/api/procurement/<trade_id>/lots')
+def get_procurement_lots(trade_id):
+    """Возвращает лоты для закупки."""
+    try:
+        lots = fetch_procurement_lots(trade_id)
+        return jsonify({"success": True, "count": len(lots), "lots": lots})
+    except Exception as e:
+        logger.error(f"❌ Ошибка при получении лотов {trade_id}: {e}", exc_info=True)
+        return jsonify({"success": False, "message": "Не удалось получить лоты"}), 500
+
+@app.route('/api/procurement/<trade_id>/info')
+def get_procurement_info(trade_id):
+    """Получаем полную информацию о закупке - всегда обновляем live-данными, если доступны."""
+    try:
+        data = load_cache()
+        procurement = None
+        for p in data:
+            if str(p.get('id')) == str(trade_id) or p.get('id') == trade_id:
+                procurement = p
+        if not procurement:
+            return jsonify({"success": False, "error": "Закупка не найдена"})
+
+        logger.info(f"⚡ Получаем свежие данные для закупки {trade_id}...")
+        live = fetch_procurement_full_details(trade_id)
+
+        if live and isinstance(live, dict):
+            # Обновляем ключи, но не перезаписываем валидными пустыми значениями
+            for key in ['title', 'number', 'organizer', 'group', 'category', 'customer', 'amount', 'method', 'status',
+                        'start_date', 'end_date', 'description', 'additional_info',
+                        'tables_info', 'related_links']:
+                val = live.get(key)
+                if val and str(val).strip() not in ['', 'None', 'null']:
+                    procurement[key] = val
+
+            # Нормализуем контакты: всегда список [{...}]
+            if live.get('contacts'):
+                if isinstance(live.get('contacts'), dict):
+                    procurement['contacts'] = [live.get('contacts')]
+                elif isinstance(live.get('contacts'), list):
+                    procurement['contacts'] = live.get('contacts')
+
+            # Структурированные поля (для фронтенда)
+            procurement['structured_details'] = {
+                'basic_info': {
+                    'title': procurement.get('title'),
+                    'number': procurement.get('number'),
+                    'organizer': procurement.get('organizer'),
+                    'customer': procurement.get('customer') or procurement.get('organizer'),
+                    'group': procurement.get('group'),
+                    'category': procurement.get('category'),
+                    'amount': procurement.get('amount'),
+                    'method': procurement.get('method'),
+                    'status': procurement.get('status'),
+                    'start_date': procurement.get('start_date'),
+                    'end_date': procurement.get('end_date')
+                },
+                'description': procurement.get('description'),
+                'additional_info': procurement.get('additional_info', live.get('additional_info')),
+                'contacts': procurement.get('contacts', live.get('contacts', {})),
+                'tables_info': procurement.get('tables_info', live.get('tables_info')),
+                'related_links': procurement.get('related_links', live.get('related_links')),
+                'raw_data': live
+            }
+            
+            # Сохраняем обновленные данные в кэш (только если даты обновились)
+            if live.get('start_date') or live.get('end_date'):
+                save_cache(data)
+                logger.info(f"💾 Кэш обновлен для закупки {trade_id}")
+
+        try:
+            procurement['lots'] = fetch_procurement_lots(trade_id)
+        except Exception as e:
+            logger.debug(f"Ошибка получения лотов для {trade_id}: {e}")
+            procurement['lots'] = []
+        return jsonify({"success": True, "procurement": procurement})
+    except Exception as e:
+        logger.error(f"Ошибка в get_procurement_info: {e}", exc_info=True)
+        return jsonify({"success": False, "error": str(e)})
+
+
+@app.route('/download-procurement-documents/<trade_id>')
+def download_procurement_documents(trade_id):
+    """Скачиваем документы закупки - ТОЛЬКО РЕАЛЬНЫЕ ФАЙЛЫ"""
+    try:
+        documents = fetch_documents_for_procurement_authenticated(trade_id)
+        
+        # Фильтруем ТОЛЬКО реальные документы (не информационные)
+        real_documents = [doc for doc in documents if doc.get('real_document', False)]
+        
+        if not real_documents:
+            return jsonify({"success": False, "error": "Реальные документы для скачивания не найдены"})
+        
+        zip_buffer = BytesIO()
+        successful_downloads = 0
+        
+        with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
+            for doc in real_documents:
+                try:
+                    doc_name = doc.get('name', 'document')
+                    download_url = doc.get('download_url')
+                    
+                    if download_url:
+                        content = download_document_content(download_url, doc_name)
+                        if content:
+                            safe_name = safe_filename(doc_name)
+                            zip_file.writestr(safe_name, content)
+                            successful_downloads += 1
+                            logger.info(f"✅ Добавлен в архив: {doc_name}")
+                        else:
+                            # Если не удалось скачать, создаем файл с информацией
+                            info_content = f"Не удалось скачать: {doc_name}\nURL: {download_url}".encode('utf-8')
+                            zip_file.writestr(f"ОШИБКА_{safe_filename(doc_name)}.txt", info_content)
+                except Exception as e:
+                    logger.error(f"❌ Ошибка обработки документа: {e}")
+                    error_content = f"Ошибка: {str(e)}".encode('utf-8')
+                    zip_file.writestr(f"ОШИБКА_{safe_filename(doc_name)}.txt", error_content)
+        
+        if successful_downloads == 0:
+            return jsonify({"success": False, "error": "Не удалось скачать ни одного документа"})
+        
+        zip_buffer.seek(0)
+        filename = f"документы_закупки_{trade_id}.zip"
+        
+        return send_file(
+            zip_buffer,
+            as_attachment=True,
+            download_name=filename,
+            mimetype='application/zip'
+        )
+        
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)})
+
+@app.route('/download-all')
+def download_all_data():
+    """Скачать все данные в CSV"""
+    try:
+        data = load_cache()
+        
+        if not data:
+            return jsonify({"success": False, "error": "Нет данных для скачивания"})
+        
+        # Создаем CSV
+        import csv
+        import io
+        csv_text = io.StringIO()
+        csv_writer = csv.writer(csv_text, delimiter=',', quotechar='"', quoting=csv.QUOTE_MINIMAL)
+        
+        # Заголовки
+        headers = ['ID', 'Номер', 'Наименование', 'Сумма', 'Метод', 'Дата начала', 
+                  'Дата окончания', 'Статус', 'Ссылка', 'Документов']
+        csv_writer.writerow(headers)
+        
+        # Данные
+        for item in data:
+            csv_writer.writerow([
+                item.get('id', ''),
+                item.get('number', ''),
+                item.get('title', '')[:100],
+                item.get('amount', ''),
+                item.get('method', ''),
+                item.get('start_date', ''),
+                item.get('end_date', ''),
+                item.get('status', ''),
+                item.get('link', ''),
+                len(item.get('documents', []))
+            ])
+        
+        # Переводим текстовый CSV в байты
+        csv_bytes = io.BytesIO(csv_text.getvalue().encode('utf-8'))
+        csv_bytes.seek(0)  # ✅ ИСПРАВЛЕНО: Убрана точка с запятой
+        
+        return send_file(
+            csv_bytes,
+            as_attachment=True,
+            download_name='закупки_qpartners.csv',
+            mimetype='text/csv'
+        )
+        
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)})
+
+@app.route('/stats')
+def get_stats():
+    """Статистика"""
+    data = load_cache()
+    
+    stats = {
+        "total": len(data),
+        "with_documents": len([p for p in data if p.get('documents')]),
+        "total_documents": sum(len(p.get('documents', [])) for p in data)
+    }
+    
+    return jsonify({"success": True, "stats": stats})
+
+@app.route('/debug-auth')
+def debug_auth():
+    """Отладка авторизации"""
+    try:
+        is_authenticated = setup_authentication()
+        
+        # Проверяем доступ к API
+        test_url = f"{API_BASE_URL}/api/public/trade/buys"
+        auth_headers = get_auth_headers()
+        response = session.get(test_url, params={"page": 1, "per_page": 1}, headers=auth_headers, timeout=10)
+        
+        return jsonify({
+            "authenticated": is_authenticated,
+            "test_api_status": response.status_code,
+            "cookies_count": len(session.cookies)
+        })
+        
+    except Exception as e:
+        return jsonify({"error": str(e)})
+
+@app.route('/debug/dates/<trade_id>')
+def debug_dates(trade_id):
+    """Отладочная страница: показывает все варианты найденных дат и контекст вокруг них."""
+    try:
+        try:
+            setup_authentication()
+        except Exception:
+            pass
+
+        page_url = f"{BASE_URL}/public/buys/show/{trade_id}"
+        response = session.get(page_url, timeout=15)
+
+        result = {
+            "trade_id": trade_id,
+            "status_code": response.status_code,
+            "html_length": len(response.text) if response.status_code == 200 else 0,
+            "found_dates": [],
+            "raw_text_samples": []
+        }
+
+        all_text = response.text if response.status_code == 200 else ""
+        date_patterns = [
+            r'\d{1,2}[\.\-/]\d{1,2}[\.\-/]\d{4}',
+            r'\d{4}[\.\-/]\d{1,2}[\.\-/]\d{1,2}',
+            r'\d{1,2}\s+[а-яА-ЯёЁ]+\s+\d{4}',
+            r'Дата начала[^<>\n]*?(\d{1,2}[\.\-/]\d{1,2}[\.\-/]\d{4})',
+            r'Дата окончания[^<>\n]*?(\d{1,2}[\.\-/]\d{1,2}[\.\-/]\d{4})',
+        ]
+
+        for pat in date_patterns:
+            for m in re.findall(pat, all_text, re.IGNORECASE):
+                if isinstance(m, tuple):
+                    raw = m[0]
+                else:
+                    raw = m
+                raw = str(raw).strip()
+                if raw and len(raw) > 3:
+                    parsed = parse_and_format_date(raw)
+                    if parsed:
+                        result["found_dates"].append({"raw": raw, "parsed": parsed, "pattern": pat})
+
+        # Сэмплы текста вокруг первых найденных raw вхождений
+        for i in range(min(5, len(result["found_dates"]))):
+            raw = result["found_dates"][i]["raw"]
+            idx = all_text.find(raw)
+            if idx != -1:
+                start = max(0, idx - 120)
+                end = min(len(all_text), idx + len(raw) + 120)
+                sample = all_text[start:end].replace('\n', ' ').replace('\r', ' ')
+                result["raw_text_samples"].append(sample)
+
+        return jsonify(result)
+    except Exception as e:
+        return jsonify({"error": str(e)})
+
+
+@app.route('/test-real-documents/<trade_id>')
+def test_real_documents(trade_id):
+    """Тестируем поиск РЕАЛЬНЫХ документов"""
+    try:
+        documents = fetch_documents_for_procurement_authenticated(trade_id)
+        real_documents = [doc for doc in documents if doc.get('real_document', False)]
+        
+        return jsonify({
+            "trade_id": trade_id,
+            "all_documents_count": len(documents),
+            "real_documents_count": len(real_documents),
+            "real_documents": real_documents,
+            "all_documents": documents
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)})
+
+
+if __name__ == '__main__':
+    if not os.path.exists('templates'):
+        os.makedirs('templates')
+        print("📁 Создана папка templates")
+
+    template_path = os.path.join('templates', 'index.html')
+    if not os.path.exists(template_path):
+        with open(template_path, 'w', encoding='utf-8') as f:
+            f.write("""<!DOCTYPE html><html><head><meta charset="UTF-8"><title>QPartners Parser</title></head><body><h3>QPartners Parser UI</h3><p>Шаблон создан.</p></body></html>""")
+        print("📄 Создан нормальный HTML шаблон")
+
+    logger.info("⚙️ Настраиваем автообновление реестра каждые 3 часа...")
+    scheduler = BackgroundScheduler()
+    scheduler.add_job(func=auto_refresh_cache,
+                      trigger=IntervalTrigger(hours=3),
+                      id='auto_refresh_job',
+                      name='Автообновление реестра закупок',
+                      replace_existing=True)
+    scheduler.start()
+    atexit.register(lambda: scheduler.shutdown())
+    logger.info("✅ Автообновление настроено и запущено!")
+
+    if not os.path.exists(DATA_FILE):
+        print("🔄 Загружаем данные через API...")
+        data = fetch_procurements_from_api()
+        if data:
+            save_cache(data)
+            print(f"✅ Кэш создан: {len(data)} записей")
+        else:
+            print("❌ Не удалось загрузить данные")
+    else:
+        data = load_cache()
+        print(f"✅ Используем кэш: {len(data)} записей")
+
+    # Зафиксированный порт: всегда один и тот же
+    host = '0.0.0.0'
+    port = int(os.environ.get('PORT', 5001))
+
+    codespace_name = os.environ.get('CODESPACE_NAME', 'your-codespace')
+    print(f"\n🌐 GitHub Codespaces HTTPS ссылка (фиксированный порт):")
+    print(f"   https://{codespace_name}-{port}.preview.app.github.dev")
+    print(f"\n📍 Доступ внутри контейнера:")
+    print(f"   http://localhost:{port}")
+    print(f"   http://127.0.0.1:{port}")
+
+    print(f"\n🔐 Cookies ({len(COOKIES)} установлено)\n{'='*80}\n")
+
+    app.run(debug=False, host=host, port=port, threaded=True, use_reloader=False)
